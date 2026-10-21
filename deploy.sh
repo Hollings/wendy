@@ -136,6 +136,7 @@ tar -czf "$TMP_TAR" \
     --exclude='wendy_secrets.json' \
     --exclude='personal-pack.tar.gz' \
     --exclude='.claude' \
+    --exclude='.runtime' \
     -C "$SCRIPT_DIR" .
 
 SIZE=$(du -h "$TMP_TAR" | cut -f1)

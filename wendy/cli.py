@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import sessions, task_auth
+from . import cache_proxy, sessions, task_auth
 from .config import (
     CLAUDE_CLI_IDLE_TIMEOUT,
     CLAUDE_CLI_MAX_RUNTIME,
@@ -866,6 +866,9 @@ async def run_cli(
     try:
         user_kwargs = {"user": CLI_SUBPROCESS_UID} if CLI_SUBPROCESS_UID else {}
         env = _build_cli_env(channel_name, channel_id, beads_enabled, enrichment=enrichment, beads_folder=beads_folder)
+        # Conversation turns go through the local cache proxy so idle pings can
+        # keep their prompt cache warm ({} = proxy off or down: call the API directly).
+        env.update(await asyncio.to_thread(cache_proxy.cli_env, channel_id))
 
         async def launch():
             token = task_auth.issue(role='controller', channel_id=channel_id,

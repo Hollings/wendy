@@ -174,7 +174,10 @@ prompt.py                         (imports: paths, fragments, config)
 enrichment.py                     (no internal imports)
 deploy_proxy.py                   (no internal imports — wendy-web deploy route handlers)
 gemini_analyzer.py                (no internal imports — Gemini media analysis route handler)
-cli.py                            (imports: paths, sessions, prompt, state, config)
+keepwarm.py, proxy_tls.py,        (no internal imports — keep-warm logic, local CA, HTTPS_PROXY front)
+  proxy_tunnel.py
+cache_proxy.py                    (imports: keepwarm, paths, proxy_tls, proxy_tunnel)
+cli.py                            (imports: paths, sessions, prompt, state, config, cache_proxy)
 tasks.py                          (imports: paths, sessions, cli, state, config)
          |
          v
@@ -254,6 +257,9 @@ which is how beads agents (same cwd, same settings.json) are excluded.
 | `/data/wendy/shared/wendy.db` | SQLite: `message_history`, `channel_sessions`, `notifications` |
 | `/root/.claude/projects/` | Claude CLI session JSONL files |
 | `/app/config/` | System prompt, hooks, settings (read-only at runtime) |
+| `/data/wendy/cache_proxy.jsonl` | Cache proxy log: every proxied conversation call and every keep-warm ping |
+| `/data/wendy/shared/keepwarm.json` | Runtime switch, `{"pings": false}` pauses pings (no restart) |
+| `/run/wendy-cache-proxy/` | Cache proxy CA + api.anthropic.com cert (root-only keys, recreated per container start) |
 
 ---
 
@@ -440,6 +446,13 @@ docker exec wendy ls -lt /root/.claude/projects/-data-wendy-channels-coding/ | h
 | `WENDY_DEV_MODE` | Set to `1` to enable dev mode | — |
 | `WENDY_RECOVERY_BASE_DELAY` | Seconds before the first queue retry after an API outage | `120` |
 | `WENDY_RECOVERY_MAX_DELAY` | Cap on the doubling retry backoff (seconds) | `1800` |
+| `WENDY_CACHE_PROXY` | `0` sends conversation turns straight to the API (no proxy, no pings) | on |
+| `WENDY_CACHE_PROXY_PORT` | Loopback port of the HTTPS_PROXY front + admin endpoints (host networking) | `18945` |
+| `WENDY_CACHE_PROXY_TLS_DIR` | Where the local CA and cert live | `/run/wendy-cache-proxy` |
+| `WENDY_KEEPWARM` | `0` = forward only, never ping (the `keepwarm.json` switch overrides at runtime) | on |
+| `WENDY_KEEPWARM_INTERVAL_MIN` | Idle minutes between pings (the cache TTL is 60) | `55` |
+| `WENDY_KEEPWARM_MAX_IDLE_H` | Stop pinging after this much silence | `12` |
+| `WENDY_KEEPWARM_MIN_TOKENS` | Skip conversations smaller than this | `20000` |
 
 ### wendy-web (sites + games + brain)
 
@@ -459,6 +472,42 @@ docker exec wendy ls -lt /root/.claude/projects/-data-wendy-channels-coding/ | h
 | `BASE_URL` | Public URL base | `https://wendy.monster` |
 | `WEBHOOK_SECRET` | HMAC secret for GitHub webhooks | — |
 
+
+## Prompt-cache keep-warm (`cache_proxy.py`)
+
+Wendy's conversations run near the 1M-token window and the CLI caches them with the
+1-hour TTL. The first turn after an hour of silence used to rewrite the whole ~800k
+context at 2x input price; a 34.7-day replay (2026-10-21) put those rewrites at 30% of
+her cost. While a channel is quiet, the proxy now replays its latest request with
+`max_tokens: 0` every 55 minutes (a cache read at 0.05x input, no output, no tools),
+for at most 12 hours. Simulated saving: about 22% of her total.
+
+How it is wired: `run_cli` adds `cache_proxy.cli_env()` to each conversation turn's CLI
+process: `HTTPS_PROXY=http://ch-<channel>:x@127.0.0.1:18945` plus `NODE_EXTRA_CA_CERTS`.
+The front (`proxy_tunnel.py`) decrypts only api.anthropic.com tunnels, using a local CA
+(`proxy_tls.py`) that only those CLI processes trust, and relays every other host
+untouched, so curl/git/pip in Wendy's tools still reach the real servers. Workers and
+the ChatGPT fallback stay direct. If the proxy cannot start, `cli_env()` returns `{}` and
+the CLI calls the API directly.
+
+Do not switch this to `ANTHROPIC_BASE_URL`. A custom base URL puts the CLI in gateway
+mode: on 2.1.280 it reported a 200k context window for Opus 5.5 and sent a different
+prompt, which would force-compact her sessions. Through HTTPS_PROXY the request is
+byte-identical to a direct one (tested: same prompt, full cache hit, 1M window).
+
+Operating it (inside the container, or on the Pi host, which shares the network):
+
+```bash
+curl -s http://127.0.0.1:18945/_keepwarm/status              # conversations, idle time, pings
+curl -s -X POST "http://127.0.0.1:18945/_keepwarm/ping?key=ch-"   # ping now (key prefix)
+echo '{"pings": false}' > /data/wendy/shared/keepwarm.json   # pause pings, no restart
+tail -n 5 /data/wendy/cache_proxy.jsonl                       # cache_read / cache_write per call
+```
+
+A healthy ping shows `cache_write` near 0 and `cache_read` equal to the conversation's
+prompt. Two misses in a row, or any error (including 429), stop pings for that
+conversation until its next real turn. Pings are not in the session transcript, so
+claude-sync's usage numbers do not include them; the proxy log does.
 
 ## Hook and context efficiency
 
