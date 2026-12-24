@@ -1,5 +1,48 @@
 # CLAUDE.md
 
+## Shared runtime
+
+Treat Discord and Colibri as transport adapters for one Wendy. Implement
+conversation behavior once in `wendy/runtime.py` and `wendy/conversation.py`.
+Keep SDK details in adapters and feature selection in `wendy/profiles.py`.
+Exercise both adapters with `python -m pytest tests/test_shared_runtime.py`.
+Use `python scripts/fleet.py` to check the running Python source on both hosts.
+Keep one process per installation, with separate databases, sessions, workspace
+roots, chat credentials and network boundaries. Never import Discord memory or
+personal fragments into a new installation by default.
+
+## Live production
+
+On startup and Discord reconnect, Wendy checks configured channels for missed
+messages using Discord history. Successful scans checkpoint locally in SQLite;
+partial scans retry without overwriting archived messages or advancing read
+cursors. Attachments retain their Discord references. Normal unread handling
+runs afterward; archived messages older than the read cursor are not replayed.
+
+Paid memory research/indexing was retired on October 23, 2026 after unbounded
+quota-failure retries. The bot no longer registers its memory MCP/API or starts
+export/backfill jobs. Normal deployments must not include the retired memory
+Compose overlay. Both supporting containers stay stopped with restart disabled;
+their volumes are retained. History search uses read-only SQLite against the
+original message_history archive; see config/docs/history_queries.md. Archived
+memory modules remain solely for inspecting/recovering old data and tests.
+
+Attachment messages have a durable inbox fence while downloads run. Readers cannot consume them or advance past them until ready; startup retries interrupted downloads. Failed downloads retain their URLs and an explicit missing-download note. `msgs -n N` and `msgs --all` inspect history without consuming unread messages.
+
+Persistent CLI process reuse is disabled (`WENDY_PERSISTENT_CLIENTS=0`). A background notification can emit its own result before the submitted conversation turn, causing the reusable transport to revoke the controller capability too early. Fresh processes still resume the same saved Claude conversation; keep reuse disabled until input/result correlation is supported.
+
+Claude usage limits can temporarily route conversations to GPT-6 Luna through the existing ChatGPT subscription. The minimal host is `services/chatgpt-fallback/host.mjs`; it reuses OAuth and file/shell tools, with no Connectome scheduler or context manager. `wendy/provider_fallback.py` persists the reset deadline and keeps Claude sessions intact. On the next real turn after reset, Claude receives a bounded transcript of recent fallback conversation. Queued Claude workers wait during coverage; Luna cannot launch/resume them. Keep both v3 services stopped. The auth directory remains owned by the server; never overwrite it with an old local copy.
+
+Discord runs in container `wendy` at `/srv/wendy-v2`. Colibri runs in a
+local isolated Compose project configured under `~/wendy-colibri`. The two
+installations share Claude subscription usage. Their chat data stays separate.
+See `docs/isolated-installations.md` for the independent Colibri volumes and
+login flow. The production Discord rollout and the isolated Compose rollout
+must both use the same tested runtime revision.
+
+Keep `wendy-v3` and `wendy-v3-web` stopped with restart disabled unless the user explicitly requests another v3 experiment. The public `wendy-web` remains live. Restore records are under `/srv/wendy-v2/runtime-releases/restore-v2-20261014T011251Z`. Do not replace the current database with the October 6 cutover snapshot.
+
+
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 # Wendy v2
@@ -46,15 +89,17 @@ The source directory is live-mounted into the container — code changes take ef
 ## Architecture: Core Request Flow
 
 ```
-Discord message
-  → WendyBot.on_message()           [discord_client.py]
-  → _generate_response()
+Incoming chat event
+  → WendyBot.on_message() or Host.handle()
+  → adapter archives message
+  → Runtime.receive() or Runtime.trigger()     [runtime.py]
+  → ConversationEngine.run()                   [conversation.py]
   → run_cli()                       [cli.py]
   → claude CLI subprocess (-p, --resume SESSION_ID, --output-format stream-json)
       ↑ stdin: nudge prompt ("you have new messages, call check_messages first")
       ↓ stdout: stream-json events (parsed but mostly ignored -- Wendy responds via API)
   → Claude uses shell helper commands that hit the internal HTTP API on localhost:8945
-      msg "hello"                   → POST /api/send_message → bot sends Discord message
+      msg "hello"                   → POST /api/send_message → adapter sends channel message
       react MSG_ID fire             → POST /api/send_message → bot adds reaction
       curl .../check_messages/:id   → GET  → bot returns recent messages from SQLite
 ```
@@ -92,7 +137,7 @@ task status/quota feedback and optional compaction notice. In manual delivery mo
 reading messages is optional even after compaction. `msgs` is the instructed route
 for message retrieval; this is a behavioral rule, not a database access restriction.
 
-Workers receive `config/agent_claude_md.txt` with the task contract and recovery
+Claude workers receive `config/agent_claude_md.txt` with the task contract and recovery
 instructions. Website/game examples are loaded on demand from
 `config/docs/project_templates.md`.
 
@@ -137,10 +182,15 @@ Wendy calls this from inside the CLI subprocess. For sending messages and reacti
 | `GET /api/check_messages/:channel_id` | Fetch recent messages from SQLite |
 | `POST /api/deploy_site` | Deploy static site tarball to wendy-web |
 | `POST /api/deploy_game` | Deploy Deno game server tarball |
-| `POST /api/analyze_file` | Gemini file analysis |
+| `POST /api/analyze_media` | Controller-only audio questions via Astra 6.3. See `services/media/README.md`. |
 | `GET /api/emojis` | Search custom server emojis |
 
 The `wendy-web` service (port 8910) hosts static sites, game containers, and the brain feed. It shares the `wendy_data` Docker volume (same SQLite DB and stream log).
+
+The private dashboard, API and WebSocket live exclusively at
+`https://brain.wendy.monster/`. Keep its host routing outside public CORS.
+Use one web worker for in-memory sessions. See
+`services/web/brain-ui/README.md` for the production UI mount and release steps.
 
 ---
 
@@ -156,52 +206,46 @@ The `wendy-web` service (port 8910) hosts static sites, game containers, and the
 
 ---
 
-## Module Import Hierarchy
+## Runtime module map
 
-```
-paths.py, models.py, config.py    (leaf — no internal imports)
-         |
-         v
-state.py                          (imports: paths, models)
-         |
-         v
-fragments.py                      (imports: paths, state)
-fragment_setup.py                 (imports: paths)
-sessions.py                       (imports: paths, state, config)
-         |
-         v
-prompt.py                         (imports: paths, fragments, config)
-enrichment.py                     (no internal imports)
-deploy_proxy.py                   (no internal imports — wendy-web deploy route handlers)
-gemini_analyzer.py                (no internal imports — Gemini media analysis route handler)
-keepwarm.py, proxy_tls.py,        (no internal imports — keep-warm logic, local CA, HTTPS_PROXY front)
-  proxy_tunnel.py
-cache_proxy.py                    (imports: keepwarm, paths, proxy_tls, proxy_tunnel)
-cli.py                            (imports: paths, sessions, prompt, state, config, cache_proxy)
-tasks.py                          (imports: paths, sessions, cli, state, config)
-         |
-         v
-api_server.py                     (imports: state, paths, config, deploy_proxy, gemini_analyzer)
-discord_client.py                 (imports: cli, api_server, tasks, state,
-                                            fragment_setup, enrichment, config)
-         |
-         v
-__main__.py                       (imports: discord_client)
-```
+| Change | Start here |
+|---|---|
+| Discord events, reconnects and delivery | `discord_client.py`, `platforms/discord.py` |
+| Connector events, local ID mapping and delivery | `platforms/remote.py`, `platforms/archive.py` |
+| Scheduling, recovery, notifications and service lifetime | `runtime.py`, `notifications.py` |
+| Tool access and prompt policy | `profiles.py` |
+| Discord commands and version reporting | `discord_commands.py` |
+| Turn ownership, transitions, inbox rollback and send receipts | `turns.py` |
+| Stable system prompt, per-turn context and compaction notices | `prompt.py` |
+| Claude process launch, session selection and client reuse | `cli.py`, `conversation_clients.py` |
+| Model output, overload detection and logs shared by both providers | `model_stream.py` |
+| Quota routing, ChatGPT execution and handoffs | `provider_fallback.py` |
+| HTTP endpoints and controller authorization | `api_server.py` |
+| Message pages, read-only history, attachment presentation and acknowledgment | `inbox.py` |
+| Database setup and legacy upgrades | `schema.py` |
+| SQLite connections and conversation queries | `state.py` |
+| Worker scheduling, task state and subprocesses | `tasks.py`, `task_store.py`, `worker_runtime.py` |
 
-No circular imports. `paths.py`, `models.py`, and `config.py` are leaf modules — import them freely.
+Signal the runtime through `receive` or `trigger`. Only `Runtime.replace` should publish a new owner via `launch_turn`. Retries within a turn keep the same job.
+Keep transport details out of `inbox.py`. Manual reads consume a page immediately. Automatic
+delivery stages a preview until the hook acknowledges it. Both remain provisional until
+the turn succeeds. History queries never advance the cursor.
+
 
 ---
 
 ## Concurrency Model
 
-`discord_client.py` runs a single asyncio event loop. Each channel has at most one `GenerationJob` (wraps an asyncio Task running `run_cli`). When a message arrives while CLI is running, `new_message_pending = True` is set; the task's `finally` block starts a new generation if pending.
+Each runtime tracks a single active owner per channel. New arrivals during a turn
+set `new_message_pending`. Once the turn settles, the runtime rechecks unread
+work if new messages arrived or the cursor advanced. It stops when a successful
+turn makes no progress and no new messages arrived.
 
 **WENDY interrupt**: typing `WENDY` (all caps) cancels the current task (which kills the CLI subprocess via `CancelledError` → `proc.kill()`), inserts a synthetic system message, and starts a fresh CLI invocation on the same session. The active job dict entry is replaced *before* `task.cancel()` so the old task's `finally` doesn't restart itself.
 
 **Synthetic messages**: notifications (task completions, webhooks) are inserted into SQLite with IDs starting at `9_000_000_000_000_000_000` so they appear in `check_messages` responses and Wendy sees them naturally.
 
-**API outage recovery**: a turn that dies on a transient API error (529 overloaded or any 5xx, see `is_transient_api_failure` in `cli.py`) first walks the in-turn ladder (retry on opus after 10s, once more after 60s). If that gives up, `_finalize_generation` hands the channel to `OutageRecovery` (`recovery.py`): a per-channel timer with doubling backoff (`WENDY_RECOVERY_BASE_DELAY`, default 120s, capped at `WENDY_RECOVERY_MAX_DELAY`, default 1800s) re-runs the queue once unread messages still exist. The first retry of an outage posts a short notice to the channel. A successful turn resets the backoff; a human-triggered turn cancels the armed timer but keeps the attempt count so repeated failures keep backing off. The failed turn's watermark rollback is what makes the retry re-read the queued messages.
+**API outage recovery**: a turn that dies on a transient API error (529 overloaded or any 5xx, see `is_transient_api_failure` in `model_stream.py`) first walks the in-turn ladder (retry on the resolved model after 10s, once more after 60s). If that gives up, `Runtime._finish` hands the channel to `OutageRecovery` (`recovery.py`): a per-channel timer with doubling backoff (`WENDY_RECOVERY_BASE_DELAY`, default 120s, capped at `WENDY_RECOVERY_MAX_DELAY`, default 1800s) re-runs the queue once unread messages still exist. The Discord adapter posts a short notice on the first retry of an outage. A successful turn resets the backoff; a human-triggered turn cancels the armed timer but keeps the attempt count so repeated failures keep backing off. The failed turn's watermark rollback is what makes the retry re-read the queued messages.
 
 ---
 
@@ -210,17 +254,23 @@ No circular imports. `paths.py`, `models.py`, and `config.py` are leaf modules �
 `bin/wtask` calls the scoped `/api/tasks` endpoint. `wendy/tasks.py` schedules work,
 `beads.py` wraps pinned BD 0.63.3 subprocesses, `task_store.py` owns durable attempts,
 mailboxes, quotas and notifications in the existing SQLite DB, and `worker_runtime.py`
-owns Claude processes, persistent sessions and append-only logs.
+launches Claude workers or the ChatGPT project driver. One worker runs per channel
+workspace by default. Restarts hold interrupted work for explicit resume.
 
-Workers use the existing shared channel workspace; one worker per channel and up to
-ORCHESTRATOR_CONCURRENCY globally. No worktrees, checkout resets or automatic deletion
-of worker output/logs. Restarts hold unfinished work for explicit resume/retry.
-Task briefs and origin threads are captured at submission, not via .current_session.
+Parallel workers are opt-in per task: `--parallel` on `wtask new`, `send` or `start`
+sets `agent_tasks.parallel`. `TaskStore._blocker` lets flagged tasks share a channel
+only with other flagged tasks, and a project never has two workers at once. An
+unflagged task waiting for the channel holds its place (`awaits_workspace`), so
+parallel work cannot starve it. `ORCHESTRATOR_CONCURRENCY` caps workers across all
+channels; each project worker container may use up to 3 CPUs and 3 GB.
 
-Fable defaults to `claude-fable-5-1`, with 10 new attempts/day globally, resetting at
-midnight America/Los_Angeles. Environment: WENDY_TASK_MODEL_LIMITS (JSON, default
-{"fable":10}), WENDY_TASK_QUOTA_TIMEZONE, WENDY_TASK_DEFAULT_MODEL (default opus).
-Worker model choices are independent of the conversational WENDY_MODEL_OVERRIDE.
+- `wtask new` and `send` use a project directory and a bounded history of decisions.
+  `project_sessions.py` tracks the session, per-request task IDs and model preference.
+  Astra handles coding by default. Choose Sol for setup and terminal work.
+- General Claude tasks use `wtask start`, a shared channel workspace and a recent
+  conversation excerpt. WENDY_TASK_DEFAULT_MODEL defaults to Sonnet.
+- Worker models are independent of WENDY_MODEL_OVERRIDE. See `wtask models`
+  for current quotas and `GET /health` for the scheduler status under `tasks`.
 
 Worker completion requires a structured result. Only success closes BD; other
 outcomes keep dependencies blocked. Notifications remain pending until consumed by
@@ -236,7 +286,6 @@ endpoints reject worker and anonymous calls. These capabilities are not an OS sa
 
 Active hooks:
 - **PreToolUse `Task` / `Agent`**: blocked — Wendy must use `wtask` instead. Public `bd` prints a deprecation warning without executing; the controller uses `/usr/local/libexec/wendy-bd` internally (`WENDY_BD_BINARY` can override it for development).
-- **PostToolUse `Read`**: `remind_analyze_file.sh` (suggest analyze_file for user images)
 - **PostToolUse `Bash`** (async): `log_bash_tool.sh` (logs commands to SQLite)
 - **PreCompact**: `pre_compact.sh` (writes a session-scoped `.compacted_<id>` flag for the next nudge)
 - **Conversation delivery**: `conversation_delivery.py` runs on UserPromptSubmit, PostToolUse, and Stop. `wenv messages manual` is the default: notices contain no contents, and Stop permits leaving messages unread. Opt-in `auto` delivers observations with acknowledgment and turn rollback. Send responses never include incoming message bodies.
@@ -273,8 +322,8 @@ Secrets live on the server at `/srv/secrets/wendy/` (mounted read-only, never ov
 
 | File | Contents |
 |------|----------|
-| `bot.env` | `DISCORD_TOKEN`, `WENDY_CHANNEL_CONFIG`, deploy tokens, `GEMINI_API_KEY` |
-| `sites.env` | `DEPLOY_TOKEN`, `BRAIN_ACCESS_CODE`, `BRAIN_SECRET` |
+| `bot.env` | `DISCORD_TOKEN`, `WENDY_CHANNEL_CONFIG`, deploy tokens |
+| `sites.env` | `DEPLOY_TOKEN`, `BRAIN_ACCESS_CODE` |
 
 A local copy with actual values is in `.env` (gitignored). See `.env.example` for the template.
 
@@ -428,7 +477,7 @@ docker exec wendy ls -lt /root/.claude/projects/-data-wendy-channels-coding/ | h
 | `WENDY_PROXY_PORT` | Internal API port | `8945` |
 | `CLAUDE_CLI_IDLE_TIMEOUT` | Kill CLI after this many seconds with no output | `600` |
 | `CLAUDE_CLI_MAX_RUNTIME` | Absolute max CLI runtime (seconds) | `3600` |
-| `ORCHESTRATOR_CONCURRENCY` | Max concurrent beads agents | `3` |
+| `ORCHESTRATOR_CONCURRENCY` | Max concurrent workers across all channels (also the ceiling for `--parallel` tasks) | `3` |
 | `ORCHESTRATOR_POLL_INTERVAL` | Seconds between beads task polls | `30` |
 | `ORCHESTRATOR_AGENT_TIMEOUT` | Max beads agent runtime (seconds) | `14400` |
 | `WENDY_WEB_URL` | Internal endpoint of the wendy-web service (deploy proxy) | `http://localhost:8910` |
@@ -437,7 +486,6 @@ docker exec wendy ls -lt /root/.claude/projects/-data-wendy-channels-coding/ | h
 | `WENDY_BOT_USER_ID` | Bot's Discord user ID (for filtering own messages) | auto-set from Discord login |
 | `WENDY_DEPLOY_TOKEN` | Token for site deploys | — |
 | `WENDY_GAMES_TOKEN` | Token for game deploys | falls back to `WENDY_DEPLOY_TOKEN` |
-| `GEMINI_API_KEY` | Gemini API for file analysis | — |
 | `DEEPSEEK_API_KEY` | Optional isolated memory researcher credential | — |
 | `WENDY_MEMORY_RESEARCHER` | Memory researcher: `gemini`, `deepseek`, or `claude` | `gemini` |
 | `WENDY_MEMORY_DEEPSEEK_MODEL` | DeepSeek memory researcher model | `deepseek-flash` |
@@ -461,7 +509,6 @@ docker exec wendy ls -lt /root/.claude/projects/-data-wendy-channels-coding/ | h
 | `DEPLOY_TOKEN` | Auth for site/game deploys | required |
 | `GAMES_TOKEN` | Auth for game deploys | falls back to `DEPLOY_TOKEN` |
 | `BRAIN_ACCESS_CODE` | Code users type to access brain feed | required |
-| `BRAIN_SECRET` | HMAC signing secret for brain tokens | required |
 | `WENDY_DB_PATH` | SQLite path (shared with wendy) | `/data/wendy/shared/wendy.db` |
 | `SITES_DIR` | Static sites directory | `/data/sites` |
 | `GAMES_DIR` | Game files directory | `/data/games` |

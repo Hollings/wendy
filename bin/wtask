@@ -1,45 +1,121 @@
 #!/usr/bin/env python3
 """Manage Wendy background tasks, or report from an authenticated worker."""
 import argparse
+import hashlib
 import json
 import os
 import sys
 import urllib.error
 import urllib.request
 import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+
+class TaskCommand(argparse.ArgumentParser):
+    """Allow flags between an optional project name and its required brief."""
+
+    def __init__(self, *args, intermixed=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.intermixed = intermixed
+
+    def parse_known_args(self, args=None, namespace=None):
+        if not self.intermixed:
+            return super().parse_known_args(args, namespace)
+        # Only leaf parsers support intermixed arguments. Python 3.11 calls
+        # parse_known_args again for each pass, so delegate those normally.
+        self.intermixed = False
+        try:
+            return self.parse_intermixed_args(args, namespace), []
+        finally:
+            self.intermixed = True
 
 
 def parser():
     root = argparse.ArgumentParser(description=__doc__)
-    commands = root.add_subparsers(dest='command', required=True)
+    commands = root.add_subparsers(dest='command', required=True, parser_class=TaskCommand)
     commands.add_parser('models', help='Model IDs, global quotas and reset times')
-    commands.add_parser('list', help='Tasks in this channel queue, including its threads')
-    start = commands.add_parser('start', help='Create work; files stay in the shared channel workspace')
+    commands.add_parser('remotes', help='SSH connections and matching projects in this conversation')
+    commands.add_parser('routes', help='Named private network and jump routes')
+    connect = commands.add_parser('connect', help='Ask the owner to set up or share an SSH login')
+    connect.add_argument('session', help='Existing project name or ID, or a fresh name with --setup (no task needed)')
+    connect.add_argument('alias', help='Short name for the new SSH connection')
+    source = connect.add_mutually_exclusive_group(required=True)
+    source.add_argument('--setup', type=int, help='DM one setup command to the author of this recent request ID')
+    source.add_argument('--message', type=int, help='Manual fallback only: owner message containing login and server key')
+    source.add_argument('--reuse', help='DM the original project owner an approval button')
+    connect.add_argument('--platform', choices=['windows', 'unix'], help='For --setup: PowerShell or macOS/Linux shell')
+    connect.add_argument('--host', help='For --setup: destination name or IPv4 (default: detect local Tailscale peer)')
+    connect.add_argument('--port', type=int, help='For --setup: SSH port (default 22)')
+    connect.add_argument('--via', help='Use a named route, or omit for automatic Tailscale or public SSH')
+    commands.add_parser('list', help='Tasks from this conversation')
+    sessions = commands.add_parser('sessions', help='Search projects, newest first, eight per page')
+    sessions.add_argument('query', nargs='?', default='', help='Search names, IDs, paths and past requests')
+    sessions.add_argument('--page', type=int, default=1)
+    sessions.add_argument('--named', action='store_true', help='Hide anonymous sessions')
+    new = commands.add_parser('new', intermixed=True, help='Start a named or anonymous project session',
+                              description='Example: wtask new build-env --model sol --dir tools/build "Check dependencies"')
+    new.add_argument('name', nargs='?', help='Omit for a one-off session with a reusable ID')
+    new.add_argument('description', help='One self-contained brief including acceptance checks')
+    new.add_argument('--dir', dest='directory', help='Project directory relative to this channel')
+    new.add_argument('--request-id')
+    new.add_argument('--model', help='Preferred project model from wtask models (default astra)')
+    send = commands.add_parser('send', help='Queue a new request in a project session')
+    send.add_argument('session')
+    send.add_argument('description')
+    for command in (new, send):
+        command.add_argument('--remote', help='Bind this project to a builder from wtask remotes. Follow-ups inherit it.')
+    send.add_argument('--request-id')
+    send.add_argument('--model', help='Preferred model for this and future requests, see wtask models')
+    commands.add_parser('latest', help='Current work and last outcome').add_argument('session')
+    record = commands.add_parser('record', help='Record a build milestone on a finished task. Sends nothing.')
+    record.add_argument('task_id')
+    record.add_argument('version', help='Exact version or build label')
+    record.add_argument('--stage', required=True, choices=['installed','tested','accepted','shared'])
+    record.add_argument('--artifact', required=True, help='Local file to hash, or remote location with --sha256')
+    record.add_argument('--sha256', help='Known digest, required for a remote artifact')
+    record.add_argument('--revision', default='', help='Source commit or snapshot')
+    record.add_argument('--note', default='', help='Evidence, e.g. who confirmed which test')
+    start = commands.add_parser('start', help='General Claude task in the shared workspace. Prefer new for projects')
     start.add_argument('title')
     start.add_argument('-d', '--description', required=True)
     start.add_argument('--model')
     start.add_argument('-p', '--priority', type=int, choices=range(5), default=2)
     start.add_argument('--after', action='append', default=[], help='Prerequisite task ID (repeatable, recorded atomically at creation)')
     start.add_argument('--request-id', help='Reuse a submission ID after an uncertain response to avoid duplicate work')
-    for name in ('show', 'result', 'resume', 'retry'):
-        commands.add_parser(name).add_argument('task_id')
-    for name in ('tell', 'stop'):
-        command = commands.add_parser(name)
+    for command in (new, send, start):
+        command.add_argument('--parallel', action='store_true',
+                             help='May run beside other --parallel tasks here. Default: one task at a time per channel')
+    for name, hint in (
+        ('show', 'Task status, checkpoint and corrections'),
+        ('result', 'Full report, checks and artifact paths'),
+        ('resume', 'Continue an interrupted, stopped or waiting attempt'),
+        ('retry', 'Start a fresh attempt on the same task'),
+    ):
+        commands.add_parser(name, help=hint).add_argument('task_id')
+    for name, hint in (('tell', 'Correct a task or answer a question'), ('stop', 'Stop and preserve files')):
+        command = commands.add_parser(name, help=hint)
         command.add_argument('task_id')
         command.add_argument('text')
-    model = commands.add_parser('model', help='Change a queued/stopped task model; starts a new attempt if changed')
+    model = commands.add_parser('model', help='Change one queued or stopped task. For future requests use send --model')
     model.add_argument('task_id')
     model.add_argument('model')
     commands.add_parser('inbox', help='Worker: receive corrections and stop status')
     commands.add_parser('ack', help='Worker: acknowledge a received correction').add_argument('message_id', type=int)
     for name in ('checkpoint', 'ask'):
-        commands.add_parser(name).add_argument('text')
+        commands.add_parser(name, help='Claude worker only').add_argument('text')
     finish = commands.add_parser('finish', help='Worker: save a structured result, then exit')
-    finish.add_argument('summary')
-    finish.add_argument('--outcome', choices=('succeeded', 'failed', 'needs_input'), default='succeeded')
+    src = finish.add_mutually_exclusive_group(required=True)
+    src.add_argument('summary', nargs='?')
+    src.add_argument('--file', help='UTF-8 JSON report, or - for stdin. Fields: summary, outcome, artifacts, verification, remaining, validation')
+    finish.add_argument('--outcome', choices=('succeeded', 'failed', 'needs_input'))
+    finish.add_argument('--validation', choices=('build-only','runtime-tested'), help='For runnable deliverables')
     finish.add_argument('--artifact', action='append', default=[])
     finish.add_argument('--check', action='append', default=[])
     finish.add_argument('--remaining', action='append', default=[])
+    root.add_argument('--json', action='store_true', help='Return the full machine-readable response')
+    for command in commands.choices.values():
+        command.add_argument('--json', action='store_true', default=argparse.SUPPRESS)
     return root
 
 
@@ -54,22 +130,218 @@ def request(body):
         return json.load(response)
 
 
+def finish_report(args):
+    if args['file'] is not None:
+        if any(args[k] for k in ('outcome','check','artifact','remaining','validation')):
+            raise ValueError('Put all report fields in the JSON file when using --file')
+        if args['file'] == '-':
+            text = sys.stdin.read(131073)
+        else:
+            with open(args['file'], encoding='utf-8-sig') as source:
+                text = source.read(131073)
+        if len(text)>131072:
+            raise ValueError('Report exceeds 128 Ki characters')
+        report = json.loads(text)
+        if not isinstance(report,dict) or set(report) - {'summary','outcome','artifacts','verification','remaining','validation'}:
+            raise ValueError('Expected a report object with fields listed in wtask finish --help')
+        report.setdefault('outcome','succeeded')
+        return report
+    report = dict(summary=args['summary'], outcome=args['outcome'] or 'succeeded',
+                  artifacts=args['artifact'], verification=args['check'], remaining=args['remaining'])
+    if args['validation']:
+        report['validation'] = args['validation']
+    return report
+
+
+def prepare_record(args):
+    if args['sha256']:
+        return
+    path = Path(args['artifact']).resolve(strict=True)
+    if not path.is_file():
+        raise ValueError('Expected a regular file to hash')
+    with path.open('rb') as stream:
+        before = os.fstat(stream.fileno())
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        after = path.stat()
+    if not os.path.samestat(before,after) or (before.st_size,before.st_mtime_ns)!=(after.st_size,after.st_mtime_ns):
+        raise ValueError('File changed while hashing. Wait for the build to finish.')
+    args.update(artifact=str(path),sha256=digest)
+
+
+def age(stamp):
+    if not stamp:
+        return "unknown"
+    elapsed = max(0, int((datetime.now(UTC) - datetime.fromisoformat(stamp)).total_seconds()))
+    if elapsed < 60:
+        return f"{elapsed}s"
+    if elapsed < 3600:
+        return f"{elapsed // 60}m"
+    return f"{elapsed // 3600}h {elapsed % 3600 // 60}m"
+
+
+def task_line(task):
+    shared = '  [parallel]' if task.get('parallel') else ''
+    return f"{task['phase'].upper()}  {task['bd_id']}  {task['model']}{shared}  {task['title']}"
+
+
+def task_detail(task, full):
+    lines = [task_line(task)]
+    if task.get('project'):
+        lines.append("Follow up: wtask send " + task['project'] + " 'next request'")
+    if task.get('suggestion'):
+        lines.append(task['suggestion'])
+    if task.get('deliverables'):
+        for build in task['deliverables'] if full else task['deliverables'][:1]:
+            lines.append(build_line(build))
+    attempts = task["attempts"]
+    attempt = next((a for a in attempts if a["id"] == task.get("attempt_id")), None)
+    if not attempt and attempts:
+        attempt = attempts[-1]
+        lines.append("Previous attempt:")
+    report = (attempt or {}).get("report") or {}
+    if attempt:
+        activity = task.get('activity_at') or attempt["last_activity"] or attempt["started_at"]
+        if activity:
+            lines.append(f"Last activity {age(activity)} ago")
+        if task.get('activity'):
+            lines.append("Latest: " + task['activity'])
+        if attempt["checkpoint"]:
+            lines.append("Checkpoint: " + (attempt["checkpoint"] if full else attempt["checkpoint"][:350]))
+        if (full or not task.get('activity')) and attempt["log_path"]:
+            lines.append("Log: " + attempt["log_path"])
+    if not full and task["messages"]:
+        acknowledged = sum(bool(m["acknowledged_at"]) for m in task["messages"])
+        lines.append(f"Corrections acknowledged: {acknowledged}/{len(task['messages'])}")
+    if report.get('validation'):
+        lines.append("Worker validation: " + report['validation'])
+    for value in report.get('remaining', []):
+        lines.append("Remaining at handoff: " + value)
+    summary = report.get("summary")
+    if task["note"] and not (summary and task["note"].startswith(summary)):
+        lines.append("Status: " + task["note"])
+    if report:
+        lines.append("Report: " + report.get("summary", ""))
+        for key, label in (("artifacts", "Artifact"), ("verification", "Check")):
+            for value in report.get(key) or []:
+                lines.append(f"{label}: {value}")
+    prerequisites = json.loads(task["prerequisites"])
+    if prerequisites:
+        lines.append("Depends on: " + ", ".join(prerequisites))
+    for message in task["messages"]:
+        if not full and message["acknowledged_at"]:
+            continue
+        status = "delivered" if message["delivered_at"] else "queued"
+        if message["acknowledged_at"]:
+            status = "acknowledged"
+        lines.append(f"Correction #{message['id']} ({status}): {message['text']}")
+    text = "\n".join(lines)
+    if not full and len(text) > 1800:
+        return text[:1800] + f"\n[More: wtask result {task['bd_id']}]"
+    return text
+
+
+def location(project):
+    return f" · remote {project['remote']}" if project.get('remote') else ''
+
+
+def build_line(b):
+    return (f"{b['stage'].capitalize()} {b['version']} · {b['artifact']} · SHA256 {b['sha256']}"
+            + (f" · source {b['revision']}" if b['revision'] else '')
+            + (f" · {b['note']}" if b['note'] else '') + f" · {b['created_at']}")
+
+
+def format_response(command, data):
+    if command == 'record':
+        return build_line(data['record'])
+    if command == 'remotes':
+        return '\n'.join(f"{r['remote']} · {r['project']}" for r in data['remotes']) or 'No SSH connections registered here.'
+    if command == 'connect':
+        return data['instruction'] + ('\n' + data['approval'] if 'approval' in data else '')
+    if command == 'routes':
+        return '\n'.join(data['routes']) or 'No private routes registered here.'
+    if command == 'sessions':
+        lines = [f"Override: {data['project_target']} for all projects. Saved preferences below."] if data.get('project_target') and data['sessions'] else []
+        for row in data['sessions']:
+            label = f"{row['name']} ({row['id']})" if row['name'] else row['id']
+            lines.append(f"{label} · {row['model']}{location(row)} · {age(row['updated_at'])} ago · {row['phase']} {row['bd_id']} · {row['title']}")
+        if data['more']:
+            lines.append(f"More sessions — repeat with --page {data['page'] + 1}")
+        return '\n'.join(lines) or 'No matching sessions on this page.'
+    if command == 'latest':
+        session = data['session']
+        lines = [f"{session['name'] or session['id']} · {session['model']}{location(session)} · {session['workspace']}"]
+        if data.get('project_target'):
+            lines.append(f"Override: {data['project_target']} for all projects.")
+        if data['active']:
+            lines.append('Active: ' + ', '.join(data['active']))
+        if data.get('deliverable'):
+            lines.append(f"Latest recorded build ({data['deliverable']['bd_id']}): " + build_line(data['deliverable']))
+        result = data['result']
+        if result:
+            lines.append(f"Last outcome: {result['bd_id']} {result['phase']} · {result['note']}")
+        return '\n'.join(lines)
+    if data.get('session') and data.get('task'):
+        session = data['session']
+        label = f"{session['name']} ({session['id']})" if session['name'] else session['id']
+        text = f"{label} · {task_line(data['task'])}{location(session)} · {session['workspace']}"
+        if waiting := data.get('waiting_on'):
+            text += (f"\nWaiting on {waiting['bd_id']} ({waiting['phase']}). Answer with wtask tell if needed, "
+                     f"then wtask resume {waiting['bd_id']}.")
+        return text
+    if command in ("show", "result"):
+        return task_detail(data, full=command == "result")
+    if command == "list":
+        tasks = sorted(reversed(data["tasks"]), key=lambda t: t["phase"] in ("succeeded", "cancelled"))
+        lines = [f"{task_line(t)}  (updated {age(t['updated_at'])} ago)" for t in tasks[:40]]
+        if len(tasks) > 40:
+            lines.append(f"{len(tasks) - 40} more tasks. Use wtask list --json for all.")
+        return "\n".join(lines) or "No tasks."
+    if command == "models":
+        target = data.get('project_target')
+        lines = [f'All projects use {target} until !worker auto.' if target else 'Projects use their saved models.']
+        for row in data["models"]:
+            limit = "uncapped" if row["limit"] is None else f"{row['remaining']}/{row['limit']} remaining"
+            lines.append(f"{row['name']} ({row['model']}): {limit}")
+        return "\n".join(lines + ["Reset: " + data["resets_at"]])
+    if command == "inbox":
+        lines = [f"#{m['id']} {m['text']}" for m in data["messages"]]
+        return data["phase"].upper() + "\n" + ("\n".join(lines) or "No corrections.")
+    if "task" in data:
+        line = ("Existing submission: " if data.get("reused") else "") + task_line(data["task"])
+        return line + ("\n" + data["suggestion"] if data.get('suggestion') else "")
+    if command == "tell":
+        return f"Correction #{data['message_id']} queued. {data['instruction']}"
+    if command == "ack":
+        return f"Acknowledged #{data['acknowledged']}"
+    return data.get("instruction") or "Saved."
+
+
 def main(argv=None):
     args = vars(parser().parse_args(argv))
-    if args['command'] == 'start':
+    raw = args.pop('json')
+    if args['command'] in ('start', 'new', 'send'):
         args['request_id'] = args.get('request_id') or str(uuid.uuid4())
         print('Submission ID: ' + args['request_id'], file=sys.stderr)
-    if args['command'] == 'finish':
-        args = {'command': 'finish', 'report': {
-            'summary': args['summary'], 'outcome': args['outcome'], 'artifacts': args['artifact'],
-            'verification': args['check'], 'remaining': args['remaining']}}
     try:
-        print(json.dumps(request(args), indent=2, ensure_ascii=False))
+        if args['command'] == 'finish':
+            args = {'command':'finish', 'report':finish_report(args)}
+        if args['command'] == 'record':
+            prepare_record(args)
+        data = request(args)
+        print(json.dumps(data, ensure_ascii=False) if raw else format_response(args['command'], data))
     except urllib.error.HTTPError as exc:
-        print(exc.read().decode(errors='replace'), file=sys.stderr)
+        body = exc.read().decode(errors="replace")
+        if not raw:
+            try:
+                error = json.loads(body)
+                body = " ".join(filter(None, (error.get("error"), error.get("instruction")))) or body
+            except ValueError:
+                pass
+        print(body, file=sys.stderr)
         return 1
-    except (OSError, ValueError) as exc:
-        print(f'wtask: {exc}. For an uncertain start response, inspect wtask list before resubmitting.', file=sys.stderr)
+    except (OSError, ValueError, RecursionError) as exc:
+        hint = ' Inspect wtask list before resubmitting.' if args['command'] in ('new','start','send') else ''
+        print(f'wtask: {exc}.{hint}', file=sys.stderr)
         return 1
     return 0
 

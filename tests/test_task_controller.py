@@ -1,6 +1,7 @@
 """Behavioral tests for durable task execution, quotas, delivery and recovery."""
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -26,11 +27,11 @@ def store(tmp_path, monkeypatch):
     return TaskStore(StateManager(tmp_path / 'state.db'))
 
 
-def add(store, ident='one', queue='coding', model='fable', origin=123):
+def add(store, ident='one', queue='coding', model='fable', origin=123, parallel=False):
     return store.add(bd_id=ident, queue=queue, origin_channel=origin, source_session='origin-session',
                      title='Implement change', description='Change the requested file and verify it.',
                      context='Original immutable brief', workspace=str(store.state.db_path.parent / queue),
-                     model=select_task_model(model))
+                     model=select_task_model(model), parallel=parallel)
 
 
 def start(store, task, now=None):
@@ -86,6 +87,51 @@ def test_shared_workspace_serializes_workers_even_on_different_models(store):
     assert store.reserve(second['key']) is None
     store.finish(first['key'], 'cancelled', 'Stopped')
     assert store.reserve(second['key']) is not None
+
+
+def test_parallel_option_shares_channel_only_between_flagged_tasks(store):
+    first = add(store, 'a', model='haiku', parallel=True)
+    second = add(store, 'b', model='haiku', parallel=True)
+    alone = add(store, 'c', model='haiku')
+    assert first['parallel'] == 1 and alone['parallel'] == 0
+    start(store, first)
+    assert store.reserve(alone['key']) is None
+    assert store.awaits_workspace(alone['key'])
+    start(store, second)
+    assert not store.awaits_workspace(second['key'])
+    for task in (first, second):
+        store.finish(task['key'], 'cancelled', 'Stopped')
+    start(store, alone)
+    late = add(store, 'd', model='haiku', parallel=True)
+    assert store.reserve(late['key']) is None
+    assert store.awaits_workspace(late['key'])
+    other_channel = add(store, 'e', queue='elsewhere', model='haiku')
+    assert store.reserve(other_channel['key']) is not None
+
+
+def test_task_waiting_on_quota_or_prerequisite_does_not_hold_the_channel(store, monkeypatch):
+    monkeypatch.setenv('WENDY_TASK_MODEL_LIMITS', '{"sonnet":0}')
+    running = add(store, 'running', model='haiku', parallel=True)
+    start(store, running)
+    capped = add(store, 'capped', model='sonnet')
+    assert not store.awaits_workspace(capped['key'])
+    parent = add(store, 'parent', model='haiku')
+    child = store.add(bd_id='child', queue='coding', origin_channel=123, source_session=None,
+                      title='Child', description='Use parent output', context='', workspace='/shared',
+                      model=MODEL_MAP['haiku'], prerequisites=['parent'])
+    assert store.awaits_workspace(parent['key'])
+    assert not store.awaits_workspace(child['key'])
+
+
+def test_existing_database_gains_parallel_column_with_tasks_unflagged(tmp_path):
+    path = tmp_path / 'legacy.db'
+    legacy = TaskStore(StateManager(path))
+    task = add(legacy)
+    legacy.conn.execute('ALTER TABLE agent_tasks DROP COLUMN parallel')
+    legacy.conn.commit()
+    upgraded = TaskStore(StateManager(path))
+    assert upgraded.get(task['key'])['parallel'] == 0
+    assert add(upgraded, 'new', parallel=True)['parallel'] == 1
 
 
 def test_spawn_failure_refunds_slot_and_retry_keeps_previous_checkpoint(store):
@@ -321,7 +367,7 @@ async def test_worker_cannot_manage_other_tasks_or_use_old_attempt(runner):
 @pytest.mark.asyncio
 async def test_api_blocks_anonymous_worker_and_cross_channel_messaging():
     handler = AsyncMock(return_value='ok')
-    request = SimpleNamespace(path='/api/send_message', headers={}, match_info={}, content_type='application/json',
+    request = SimpleNamespace(path='/api/send_message', app={}, headers={}, match_info={}, content_type='application/json',
                               json=AsyncMock(return_value={'channel_id': 123}))
     assert (await api_server.controller_capability(request, handler)).status == 403
     token = task_auth.issue(role='worker', task_key='coding:one', attempt_id='1')
@@ -371,6 +417,101 @@ async def test_scheduler_skips_exhausted_model_but_runs_available_model(runner):
     assert runner.runtime.launch.call_args.args[0]['key'] == cheap['key']
 
 
+def _settle(runner, task):
+    runner.store.finish(task['key'], 'cancelled', 'Stopped')
+    del runner.agents[task['key']]
+
+
+@pytest.mark.asyncio
+async def test_scheduler_runs_flagged_tasks_together_and_keeps_exclusive_task_in_line(runner):
+    first = add(runner.store, 'p1', model='haiku', parallel=True)
+    alone = add(runner.store, 'solo', model='haiku')
+    second = add(runner.store, 'p2', model='haiku', parallel=True)
+    third = add(runner.store, 'p3', model='haiku', parallel=True)
+    runner.beads.ready.return_value = [{'id': t['bd_id']} for t in (first, alone, second, third)]
+    runner.runtime.launch.return_value = SimpleNamespace(process=SimpleNamespace(pid=12345), log_path=Path('/logs/test'))
+
+    def phases():
+        return [runner.store.get(t['key'])['phase'] for t in (first, alone, second, third)]
+
+    await runner._schedule()
+    # The exclusive task is next in line, so the flagged tasks behind it wait too.
+    assert phases() == ['running', 'queued', 'queued', 'queued']
+    _settle(runner, first)
+    await runner._schedule()
+    assert phases() == ['cancelled', 'running', 'queued', 'queued']
+    _settle(runner, alone)
+    await runner._schedule()
+    assert phases() == ['cancelled', 'cancelled', 'running', 'running']
+    assert set(runner.agents) == {second['key'], third['key']}
+
+
+@pytest.mark.asyncio
+async def test_parallel_launches_respect_global_worker_cap(runner, monkeypatch):
+    import wendy.tasks
+    monkeypatch.setattr(wendy.tasks, 'CONCURRENCY', 2)
+    tasks = [add(runner.store, f'p{i}', model='haiku', parallel=True) for i in range(3)]
+    runner.beads.ready.return_value = [{'id': t['bd_id']} for t in tasks]
+    runner.runtime.launch.return_value = SimpleNamespace(process=SimpleNamespace(pid=12345), log_path=Path('/logs/test'))
+    await runner._schedule()
+    assert [runner.store.get(t['key'])['phase'] for t in tasks] == ['running', 'running', 'queued']
+    assert runner.runtime.launch.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_unflagged_tasks_still_launch_one_per_channel(runner):
+    tasks = [add(runner.store, f't{i}', model='haiku') for i in range(3)]
+    runner.beads.ready.return_value = [{'id': t['bd_id']} for t in tasks]
+    runner.runtime.launch.return_value = SimpleNamespace(process=SimpleNamespace(pid=12345), log_path=Path('/logs/test'))
+    await runner._schedule()
+    await runner._schedule()
+    assert [runner.store.get(t['key'])['phase'] for t in tasks] == ['running', 'queued', 'queued']
+    assert runner.runtime.launch.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_parallel_flag_is_recorded_restored_from_bd_and_part_of_the_submission(runner):
+    scope = {'role': 'controller', 'queue': 'coding', 'channel_id': 999, 'session_id': 'thread'}
+    body = {'command': 'start', 'title': 'Task', 'description': 'Specification', 'model': 'haiku',
+            'request_id': str(uuid.uuid4()), 'parallel': True}
+    runner.beads.json.side_effect = [[], {'id': 'flagged'}]
+    task = (await runner.command(scope, body))['task']
+    assert task['parallel'] == 1
+    create = runner.beads.json.call_args.args
+    metadata = json.loads(create[create.index('--metadata') + 1])['wendy']
+    assert metadata['parallel'] is True
+    with pytest.raises(ValueError, match='different request'):
+        await runner.command(scope, {**body, 'parallel': False})
+    with pytest.raises(ValueError, match='true or false'):
+        await runner.command(scope, {**body, 'request_id': str(uuid.uuid4()), 'parallel': 'yes'})
+    # A task known only to BD (state lost) is adopted with the flag it was submitted with.
+    runner.beads.show.return_value = {'id': 'restored', 'title': 'Restored', 'description': 'Do it',
+                                      'metadata': {'wendy': dict(metadata, request_id=str(uuid.uuid4()))}}
+    assert (await runner._adopt('coding', {'id': 'restored'}))['parallel'] == 1
+    runner.beads.show.return_value = {'id': 'plain', 'title': 'Plain', 'description': 'Do it', 'metadata': {}}
+    assert (await runner._adopt('coding', {'id': 'plain'}))['parallel'] == 0
+
+
+@pytest.mark.asyncio
+async def test_only_flagged_shared_workspace_workers_are_told_about_neighbours(store, tmp_path, monkeypatch):
+    from wendy import worker_runtime
+    monkeypatch.setattr(worker_runtime, 'WENDY_BASE', tmp_path)
+    monkeypatch.setattr(worker_runtime, 'channel_dir', lambda _: tmp_path)
+    monkeypatch.setattr(worker_runtime, 'CLI_SUBPROCESS_UID', None)
+    spawned = AsyncMock(return_value=SimpleNamespace(pid=1, returncode=0))
+    monkeypatch.setattr(worker_runtime.asyncio, 'create_subprocess_exec', spawned)
+    prompts = []
+    for ident, parallel in (('flagged', True), ('plain', False)):
+        task = add(store, ident, queue=ident, model='haiku', parallel=parallel)
+        attempt = store.reserve(task['key'])
+        agent = await worker_runtime.WorkerRuntime(['claude']).launch(store.get(task['key']), attempt)
+        agent.log_file.close()
+        task_auth.revoke(agent.token)
+        command = spawned.call_args.args
+        prompts.append(command[command.index('-p') + 1])
+    assert 'PARALLEL RUN' in prompts[0] and 'PARALLEL RUN' not in prompts[1]
+
+
 @pytest.mark.asyncio
 async def test_worker_inbox_does_not_trigger_bd_rescan(runner):
     task = add(runner.store)
@@ -397,3 +538,61 @@ def test_uncertain_launch_crash_preserves_quota_charge(store):
     store.begin_launch(attempt['id'])
     store.finish(task['key'], 'interrupted', 'Crashed before PID persistence')
     assert fable(store)['used'] == 1
+
+
+def test_pending_summary_filters_history_and_prioritizes_live_work(store):
+    add(store, 'elsewhere', queue='chat')
+    for phase in ('succeeded', 'cancelled', 'failed', 'timed_out', 'interrupted'):
+        store.set_phase(add(store, phase)['key'], phase, notify=False)
+    active = add(store, 'live')
+    store.set_phase(active['key'], 'running', notify=False)
+    for i in range(12):
+        add(store, str(i))
+    rows = store.pending_summary('coding')
+    assert len(rows) == 9 and rows[0]['bd_id'] == 'live'
+    assert all(row['phase'] == 'queued' for row in rows[1:])
+    assert set(rows[0]) == {'bd_id', 'phase', 'title'}
+
+
+def test_saved_report_is_immutable_but_retries_are_safe(store):
+    task = add(store)
+    start(store, task)
+    report = {'outcome': 'succeeded', 'summary': 'saved'}
+    store.report(task['key'], report)
+    store.report(task['key'], dict(report))
+    with pytest.raises(ValueError, match='different result'):
+        store.report(task['key'], {**report, 'summary': 'replacement'})
+    assert store.detail(task['key'])['attempts'][0]['report'] == report
+
+
+async def test_snapshot_avoids_duplicate_writes_and_full_task_reads(runner, tmp_path, monkeypatch):
+    import wendy.tasks
+    monkeypatch.setattr(wendy.tasks, 'WENDY_BASE', tmp_path)
+    (tmp_path / 'shared').mkdir()
+    task = add(runner.store)
+    monkeypatch.setattr(runner.store, 'list', lambda *a: pytest.fail('full history scan'))
+    assert runner.store.queued_tasks('coding')[0]['key'] == task['key']
+    assert runner.store.pending_bd_updates()[0][1] == 'open'
+    await runner._snapshot()
+    path = tmp_path / 'shared/beads_snapshot.json'
+    import os
+    os.utime(path, (1, 1))
+    await runner._snapshot()
+    assert path.stat().st_mtime == 1
+    runner.store.stop(task['key'], 'cancel')
+    await runner._snapshot()
+    assert 'cancelled' in path.read_text()
+
+
+async def test_submission_keeps_whole_records_and_checks_dependencies(runner):
+    import json
+    for mid in range(1, 21):
+        runner.store.state.insert_message(mid, 123, 1, 1, 'friend', False, 'x' * 3000, mid)
+    runner.beads.json.side_effect = [[], {'id': 'long'}]
+    scope = {'role': 'controller', 'queue': 'coding', 'channel_id': 123}
+    body = {'command': 'start', 'title': 'test', 'description': 'test', 'request_id': str(uuid.uuid4())}
+    result = await runner.command(scope, body)
+    raw = result['task']['context']
+    assert len(raw) <= 24000 and json.loads(raw)[-1]['message_id'] == 20
+    with pytest.raises(ValueError, match='different request'):
+        await runner.command(scope, {**body, 'after': ['new']})
