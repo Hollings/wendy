@@ -339,7 +339,11 @@ A local copy with actual values is in `.env` (gitignored). See `.env.example` fo
 ./deploy.sh --logs         # Tail production logs
 ```
 
-The script rsyncs the repo to `$DEPLOY_HOST` and runs `docker compose up -d --build`. Requires `rsync` (Linux/macOS). On Windows, manually `scp` changed files to `/srv/wendy-v2/` on the server, then `ssh $DEPLOY_HOST "cd /srv/wendy-v2/deploy && docker compose up -d --build wendy"`.
+The script packs the checkout with `tar`, uploads it with `scp` (no `rsync`; it runs under Git Bash on Windows) and runs `docker compose up -d --build`. It ships the whole working tree, so check `python scripts/fleet.py` and the diff against the server first.
+
+The upload is installed by `deploy/install-tree.sh`, which syncs the new tree over `/srv/wendy-v2` in place and prunes files the repo no longer carries. Nothing is removed wholesale: the bind-mounted `config/` keeps its inode, and the paths in `SERVER_ONLY` at the top of `deploy.sh` are never deleted or replaced. Those exist only on the server: `runtime-releases/` (restore snapshots of targeted releases), `deploy/docker-compose.override.yml`, `deploy/remote/.env` and `services/web/board_channels.json`. Add any new server-only file to that list before it is created on the server. `deploy/check-line-endings.sh` stops the deploy if a script in the checkout has CRLF line endings. Both scripts are covered by `tests/test_deploy_scripts.py`.
+
+Small production changes have been shipped as targeted releases instead: the replaced files are snapshotted under `/srv/wendy-v2/runtime-releases/<name>/before`, a thin image is built on `deploy-wendy:<name>-before`, and each release keeps a `manifest.json` with its rollback command.
 
 **Fragment sync**: after deploying code, run `scripts/sync-fragments.sh` to diff repo fragments against the server's live copies and resolve conflicts interactively. Wendy edits fragments at runtime, so repo and server can diverge.
 

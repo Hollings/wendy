@@ -26,6 +26,16 @@ SERVER="${DEPLOY_HOST:?Set DEPLOY_HOST in .env or environment}"
 REMOTE_DIR="/srv/wendy-v2"
 COMPOSE="sudo docker compose -f $REMOTE_DIR/deploy/docker-compose.yml"
 
+# Paths under $REMOTE_DIR that belong to the server, not to this checkout.
+# A deploy never deletes or replaces them (see deploy/install-tree.sh).
+# Exact paths relative to $REMOTE_DIR; wildcards are rejected.
+SERVER_ONLY=(
+    runtime-releases                    # restore snapshots of targeted releases
+    deploy/docker-compose.override.yml  # host compose overlay
+    deploy/remote/.env                  # host settings for the SSH overlay
+    services/web/board_channels.json    # channels shown on the task board
+)
+
 RESTART_ONLY=false
 LOGS_ONLY=false
 BUILD=true
@@ -52,15 +62,13 @@ remote() { ssh -o ConnectTimeout=15 "$SERVER" "$@"; }
 echo "==> Checking SSH to $SERVER..."
 remote "echo 'OK'" || { echo "ERROR: Cannot reach $SERVER"; exit 1; }
 
-# Preserve the enabled memory stack on later code deploys. Operator settings
-# stay with the server's secrets so packaging cannot reset the feature flag.
-MEMORY_ENV="/srv/secrets/wendy/memory-bot.env"
-if remote "sudo test -f $MEMORY_ENV"; then
-    COMPOSE="sudo docker compose --env-file $MEMORY_ENV -f $REMOTE_DIR/deploy/docker-compose.yml -f $REMOTE_DIR/deploy/docker-compose.memory.yml"
-    if [[ "$TARGET" != "web" ]] && remote "sudo grep -Eq '^WENDY_MEMORY_ENABLED=(true|1|yes)$' $MEMORY_ENV"; then
-        SERVICES="$SERVICES memory"
-    fi
+# Keep an already-enabled SSH installation on both bot and web deploys.
+# Fresh installations still opt in explicitly with the remote overlay.
+if remote "sudo docker inspect wendy --format '{{range .Mounts}}{{println .Destination}}{{end}}' 2>/dev/null | grep -qx /run/wendy-links"; then
+    COMPOSE="$COMPOSE -f $REMOTE_DIR/deploy/remote/compose.yml"
 fi
+
+# Paid memory indexing/research is retired. Deploy only the bot/web stack.
 
 if $LOGS_ONLY; then
     remote "$COMPOSE logs -f --tail=50 $SERVICES"
@@ -76,6 +84,10 @@ if $RESTART_ONLY; then
     remote "$COMPOSE logs --tail=15 $SERVICES"
     exit 0
 fi
+
+# --- Check the checkout ---
+# Stop before anything is uploaded if a script would not run on the server.
+bash "$SCRIPT_DIR/deploy/check-line-endings.sh" "$SCRIPT_DIR"
 
 # --- Backup database ---
 BACKUP_DIR="/srv/wendy-backups"
@@ -147,31 +159,23 @@ echo "==> Uploading to $SERVER:$REMOTE_DIR..."
 scp -o ConnectTimeout=15 "$TMP_TAR" "$SERVER:/tmp/wendy-v2-deploy.tar.gz"
 rm -f "$TMP_TAR"
 
-# $REMOTE_DIR/config is bind-mounted read-only into the RUNNING wendy container
-# (/app/config). rm -rf'ing the whole tree would yank the mounted inode away --
-# the live bot loses its system prompt, hooks, and settings until the container
-# is recreated (and a web-only deploy never recreates it). So: extract to a
-# staging dir, swap everything except config/, and sync config/ contents in
-# place so its directory inode survives.
+# Extract to a staging dir, then let deploy/install-tree.sh (shipped in the
+# tarball) sync it over the live tree in place: files are copied over, and files
+# the repo no longer carries are pruned. Nothing is removed wholesale, because:
+#   - $REMOTE_DIR/config is bind-mounted read-only into the RUNNING wendy
+#     container (/app/config). Removing the directory would yank the mounted
+#     inode away -- the live bot loses its system prompt, hooks, and settings
+#     until the container is recreated (and a web-only deploy never recreates it).
+#   - the SERVER_ONLY paths exist only on the server and must survive every deploy.
+KEEP_ON_SERVER="$(printf '%q ' "${SERVER_ONLY[@]}")"  # quoted for the remote shell
 remote "
     set -e
     STAGING=$REMOTE_DIR.staging
     sudo rm -rf \$STAGING
-    sudo mkdir -p \$STAGING $REMOTE_DIR/config
+    sudo mkdir -p \$STAGING
     sudo tar -xzf /tmp/wendy-v2-deploy.tar.gz -C \$STAGING
     rm -f /tmp/wendy-v2-deploy.tar.gz
-
-    # Replace everything except config/ wholesale.
-    sudo find $REMOTE_DIR -mindepth 1 -maxdepth 1 ! -name config -exec rm -rf {} +
-    sudo find \$STAGING -mindepth 1 -maxdepth 1 ! -name config -exec mv -t $REMOTE_DIR {} +
-
-    # Sync config/ contents in place (keep the mounted dir inode alive), then
-    # prune files that no longer exist in the repo.
-    sudo cp -a \$STAGING/config/. $REMOTE_DIR/config/
-    (cd $REMOTE_DIR/config && sudo find . -type f -print0) | while IFS= read -r -d '' f; do
-        [ -e \"\$STAGING/config/\$f\" ] || sudo rm -f \"$REMOTE_DIR/config/\$f\"
-    done
-    sudo find $REMOTE_DIR/config -depth -type d -empty -delete 2>/dev/null || true
+    sudo bash \$STAGING/deploy/install-tree.sh \$STAGING $REMOTE_DIR $KEEP_ON_SERVER
     sudo rm -rf \$STAGING
 "
 
