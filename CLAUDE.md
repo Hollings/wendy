@@ -343,6 +343,12 @@ The script packs the checkout with `tar`, uploads it with `scp` (no `rsync`; it 
 
 The upload is installed by `deploy/install-tree.sh`, which syncs the new tree over `/srv/wendy-v2` in place and prunes files the repo no longer carries. Nothing is removed wholesale: the bind-mounted `config/` keeps its inode, and the paths in `SERVER_ONLY` at the top of `deploy.sh` are never deleted or replaced. Those exist only on the server: `runtime-releases/` (restore snapshots of targeted releases), `deploy/docker-compose.override.yml`, `deploy/remote/.env` and `services/web/board_channels.json`. Add any new server-only file to that list before it is created on the server. `deploy/check-line-endings.sh` stops the deploy if a script in the checkout has CRLF line endings. Both scripts are covered by `tests/test_deploy_scripts.py`.
 
+Each service is deployed with the compose files its running container was created from, read from the container's Compose label by `deploy/compose-files.sh`. That keeps overlays applied on the server: the SSH overlay (`deploy/remote/compose.yml`) on both services, and on `wendy-web` the brain viewer's `/srv/wendy-v3/deploy/docker-compose.brain-viewer.yml`. The script prints the files it will use and stops before changing anything if one of them is missing. The retired memory overlay is always left out. To deploy a service with a different set of files, recreate its container by hand once; later deploys follow.
+
+After the restart, `deploy/wait-healthy.sh` polls each deployed service's `/health` for up to `DEPLOY_HEALTH_TIMEOUT` seconds (default 120; the bot needs about 20). The deploy exits non-zero if a service does not come up. These two scripts are covered by `tests/test_deploy_compose.py`.
+
+A full build on the Pi that misses the layer cache rebuilds from the base image and picks up newer unpinned packages (Node, Playwright, Python packages outside `requirements.txt`).
+
 Small production changes have been shipped as targeted releases instead: the replaced files are snapshotted under `/srv/wendy-v2/runtime-releases/<name>/before`, a thin image is built on `deploy-wendy:<name>-before`, and each release keeps a `manifest.json` with its rollback command.
 
 **Fragment sync**: after deploying code, run `scripts/sync-fragments.sh` to diff repo fragments against the server's live copies and resolve conflicts interactively. Wendy edits fragments at runtime, so repo and server can diverge.

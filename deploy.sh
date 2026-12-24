@@ -24,7 +24,7 @@ if [[ -z "${DEPLOY_HOST:-}" && -f "$SCRIPT_DIR/.env" ]]; then
 fi
 SERVER="${DEPLOY_HOST:?Set DEPLOY_HOST in .env or environment}"
 REMOTE_DIR="/srv/wendy-v2"
-COMPOSE="sudo docker compose -f $REMOTE_DIR/deploy/docker-compose.yml"
+HEALTH_TIMEOUT="${DEPLOY_HEALTH_TIMEOUT:-120}"  # seconds to wait for a service to answer
 
 # Paths under $REMOTE_DIR that belong to the server, not to this checkout.
 # A deploy never deletes or replaces them (see deploy/install-tree.sh).
@@ -58,20 +58,55 @@ esac
 
 remote() { ssh -o ConnectTimeout=15 "$SERVER" "$@"; }
 
+# Run one of this checkout's deploy/ scripts on the server without installing it.
+remote_script() {
+    local script="$SCRIPT_DIR/deploy/$1"; shift
+    remote "sudo bash -s -- $(printf '%q ' "$@")" < "$script"
+}
+
+container_of() { case "$1" in wendy) echo wendy ;; web) echo wendy-web ;; esac; }
+health_url()   { case "$1" in wendy) echo http://127.0.0.1:8945/health ;; web) echo http://127.0.0.1:8910/health ;; esac; }
+
+# The compose command for one service. Each service is deployed with the files
+# its running container was created from (see deploy/compose-files.sh), so the
+# SSH overlay and the brain viewer's overlay on wendy-web survive a deploy. The
+# retired memory overlay is never included.
+compose() { local var="COMPOSE_$1"; echo "${!var}"; }
+resolve_compose() {
+    local svc files file args
+    for svc in $SERVICES; do
+        files="$(remote_script compose-files.sh "$(container_of "$svc")" "$REMOTE_DIR")" || return 1
+        args=""
+        while IFS= read -r file; do
+            if [[ -n "$file" ]]; then args+=" -f $(printf '%q' "$file")"; fi
+        done <<< "$files"
+        [[ -n "$args" ]] || { echo "ERROR: no compose files for $svc"; return 1; }
+        printf -v "COMPOSE_$svc" '%s' "sudo docker compose$args"
+        echo "    $svc:$args"
+    done
+}
+
+# Wait for each service to answer its health check, then show its latest log.
+# Returns 1 if any service did not come up.
+wait_for_services() {
+    local svc failed=0
+    for svc in $SERVICES; do
+        remote_script wait-healthy.sh "$(health_url "$svc")" "$HEALTH_TIMEOUT" || failed=1
+        remote "$(compose "$svc") logs --tail=15 $svc"
+    done
+    return $failed
+}
+
 # --- Preflight ---
 echo "==> Checking SSH to $SERVER..."
 remote "echo 'OK'" || { echo "ERROR: Cannot reach $SERVER"; exit 1; }
 
-# Keep an already-enabled SSH installation on both bot and web deploys.
-# Fresh installations still opt in explicitly with the remote overlay.
-if remote "sudo docker inspect wendy --format '{{range .Mounts}}{{println .Destination}}{{end}}' 2>/dev/null | grep -qx /run/wendy-links"; then
-    COMPOSE="$COMPOSE -f $REMOTE_DIR/deploy/remote/compose.yml"
-fi
-
-# Paid memory indexing/research is retired. Deploy only the bot/web stack.
+echo "==> Compose files..."
+resolve_compose || { echo "ERROR: Cannot tell which compose files to deploy with. Nothing was changed."; exit 1; }
 
 if $LOGS_ONLY; then
-    remote "$COMPOSE logs -f --tail=50 $SERVICES"
+    # Every service is defined in the base file, so one command can follow them all.
+    remote "$(compose "${SERVICES%% *}") logs -f --tail=50 $SERVICES"
     exit 0
 fi
 
@@ -79,9 +114,11 @@ if $RESTART_ONLY; then
     echo "==> Recreating $SERVICES from current image (no upload/rebuild)..."
     # "compose restart" reuses the old container and never re-reads env_file,
     # so edits to /srv/secrets/wendy/*.env would silently not apply.
-    remote "$COMPOSE up -d --no-build --force-recreate $SERVICES"
-    sleep 3
-    remote "$COMPOSE logs --tail=15 $SERVICES"
+    for svc in $SERVICES; do
+        remote "$(compose "$svc") up -d --no-build --force-recreate $svc"
+    done
+    echo "==> Waiting for health (up to ${HEALTH_TIMEOUT}s each)..."
+    wait_for_services || { echo "ERROR: not every service came back healthy; see the log above."; exit 1; }
     exit 0
 fi
 
@@ -187,24 +224,14 @@ remote "
 
 # --- Build & start ---
 echo "==> Building and restarting $SERVICES..."
-remote "$COMPOSE up -d --build $SERVICES"
+for svc in $SERVICES; do
+    remote "$(compose "$svc") up -d --build $svc"
+done
 
 # --- Verify ---
-echo "==> Verifying..."
-sleep 5
-remote "$COMPOSE logs --tail=15 $SERVICES"
-
-echo ""
-remote "
-    if curl -sf http://127.0.0.1:8945/health > /dev/null 2>&1; then
-        echo 'wendy API (8945): OK'
-    else
-        echo 'wendy API (8945): NOT RESPONDING (may still be starting)'
-    fi
-    if curl -sf http://127.0.0.1:8910/health > /dev/null 2>&1; then
-        echo 'wendy-web (8910): OK'
-    else
-        echo 'wendy-web (8910): NOT RESPONDING (may not be deployed)'
-    fi
-"
+echo "==> Waiting for health (up to ${HEALTH_TIMEOUT}s each)..."
+if ! wait_for_services; then
+    echo "ERROR: the new containers are running but not every service is healthy; see the log above."
+    exit 1
+fi
 echo "==> Deploy complete."
