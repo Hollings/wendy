@@ -109,7 +109,13 @@ remote "
                    cp /data/shared/wendy.db-wal /backup/wendy-${TIMESTAMP}.db-wal 2>/dev/null;
                    cp /data/shared/wendy.db-shm /backup/wendy-${TIMESTAMP}.db-shm 2>/dev/null' || true
     fi
-    sudo find $BACKUP_DIR -name 'wendy-*.db*' -mtime +7 -delete 2>/dev/null || true
+    # Clear backups older than a week, but only once this run's backup exists,
+    # so there is always at least one to restore from.
+    if sudo test -s $BACKUP_DIR/wendy-${TIMESTAMP}.db; then
+        sudo find $BACKUP_DIR -name 'wendy-*.db*' -mtime +7 -delete 2>/dev/null || true
+    else
+        echo '    WARNING: no backup was written this run; older backups were kept.'
+    fi
 "
 
 # --- Stamp running version ---
