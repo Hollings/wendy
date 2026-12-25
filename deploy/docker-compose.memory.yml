@@ -1,19 +1,12 @@
-# Add to the existing deployment with -f deploy/docker-compose.memory.yml.
-# Service keys and Claude OAuth live in memory.env; inference credentials in hindsight.env.
+# RETIRED: retained only for recovering saved data. Never part of normal deploys.
 services:
-  wendy:
-    env_file:
-      - /srv/secrets/wendy/memory-bot.env
-    environment:
-      WENDY_MEMORY_ENABLED: "${WENDY_MEMORY_ENABLED:-true}"
-      WENDY_MEMORY_URL: "http://127.0.0.1:${WENDY_MEMORY_PORT:-8950}"
-
   memory:
+    profiles: [retired-memory]
     build:
       context: ..
       dockerfile: services/memory/Dockerfile
     init: true
-    restart: unless-stopped
+    restart: "no"
     mem_limit: 1g
     cpus: 1.0
     ports:
@@ -30,9 +23,10 @@ services:
     depends_on: [hindsight]
 
   hindsight:
+    profiles: [retired-memory]
     image: ghcr.io/vectorize-io/hindsight:0.10.2
     init: true
-    restart: unless-stopped
+    restart: "no"
     mem_limit: 4g
     cpus: 2.0
     shm_size: 1gb

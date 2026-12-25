@@ -228,10 +228,8 @@ def test_researcher_and_controller_have_explicit_disjoint_tools(monkeypatch):
     assert argv[argv.index('--permission-mode') + 1] == 'dontAsk'
     monkeypatch.setenv('WENDY_MEMORY_ENABLED', 'true')
     main = build_cli_command('claude', 'session', True, '', {'name': 'test'}, 'sonnet')
-    assert 'mcp__memory__research_memory' in main[main.index('--allowedTools') + 1]
-    config = json.loads(main[main.index('--mcp-config') + 1])
-    assert set(config['mcpServers']) == {'memory'}
-    assert 'WENDY_MEMORY_SERVICE_TOKEN' not in json.dumps(config)
+    assert 'mcp__memory__research_memory' not in main[main.index('--allowedTools') + 1]
+    assert '--mcp-config' not in main  # Old environment flags cannot reactivate it.
 
 
 async def test_hindsight_pending_revision_survives_edit_and_lost_ack(index):
@@ -284,9 +282,12 @@ async def stack(tmp_path, monkeypatch):
     service.app[RESEARCHER].gateway_url = str(service.make_url('/v1/retrieve'))
     monkeypatch.setenv('WENDY_MEMORY_URL', str(service.make_url('')).rstrip('/'))
     monkeypatch.setattr(api_server, 'state_manager', state)
-    monkeypatch.setattr(api_server, '_channel_configs', {7: {'name': 'test'}})
     token = task_auth.issue(role='controller', channel_id=7, active=True)
-    bot = TestClient(TestServer(api_server.create_app()), headers={'Authorization': 'Bearer ' + token})
+    # Exercise archived modules explicitly; production no longer installs them.
+    from wendy.memory_api import install
+    app = api_server.create_app()
+    install(app, lambda: state, lambda: {7: {'name': 'test'}})
+    bot = TestClient(TestServer(app), headers={'Authorization': 'Bearer ' + token})
     await bot.start_server()
     try:
         yield state, index, service, bot, token, config
@@ -304,8 +305,9 @@ async def test_real_stdio_mcp_through_bot_researcher_gateway_index(stack, monkey
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
     (workspace / 'secrets.py').write_text('raise RuntimeError("Workspace secrets.py was imported")\n')
-    argv = build_cli_command('claude', 'session', True, '', {'name': 'test'}, 'sonnet')
-    server = json.loads(argv[argv.index('--mcp-config') + 1])['mcpServers']['memory']
+    import sys
+    server = {'command': sys.executable, 'args': ['-P', '-m', 'wendy.memory_mcp'],
+              'env': {'PYTHONPATH': str(Path(__file__).resolve().parents[1])}}
     params = StdioServerParameters(command=server['command'], args=server['args'], cwd=str(workspace), env={
         **server['env'], 'WENDY_API_TOKEN': token, 'WENDY_PROXY_PORT': str(bot.server.port),
     })

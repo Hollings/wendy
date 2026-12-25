@@ -281,3 +281,11 @@ quality set is not populated yet; a synthetic smoke pass is not a quality benchm
 - Images/attachments are URL references only. Claude session logs, old file
   revisions, a Brain trace UI, and automatically seeded production evals are not
   part of this pilot. Source evidence remains authoritative.
+# Retired October 23, 2026
+
+The paid memory stack is no longer connected to Wendy. Do not follow the enable
+or deployment instructions below for normal operation. Both supporting services
+are stopped with restart disabled and their volumes are preserved. Use read-only
+queries against the original SQLite archive, as described in
+`config/docs/history_queries.md`. The following notes document the old experiment.
+
