@@ -1,26 +1,17 @@
 #!/usr/bin/env python3
-"""Fetch recent Discord messages from Wendy's internal API.
-
-Usage:
-    msgs              # fetch new messages since last check
-    msgs -n 10        # fetch last 10 messages regardless of watermark
-    msgs --all        # fetch all messages (ignores watermark)
-    msgs --raw        # dump raw JSON (for debugging)
-"""
+"""Read the inbox or inspect history in this conversation."""
 import argparse
 import json
 import os
 import sys
+import urllib.parse
 import urllib.request
-from datetime import datetime
-from zoneinfo import ZoneInfo
+from pathlib import Path
 
-SYNTHETIC_THRESHOLD = 9_000_000_000_000_000_000  # synthetic/context messages
-
-# Display timestamps in Pacific time so Wendy matches her users' local clock
-# instead of reading raw UTC (the container's system TZ). DST-aware: %Z shows
-# PST in winter, PDT in summer.
-DISPLAY_TZ = ZoneInfo("America/Los_Angeles")
+# The installed helper lives in /usr/local/bin, outside the application package.
+root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, "/app" if root == Path("/usr/local") else str(root))
+from wendy.transcript import SYNTHETIC_THRESHOLD, format_message  # noqa: E402
 
 
 def filter_messages(messages: list[dict], bot_id: str = "0") -> list[dict]:
@@ -33,92 +24,76 @@ def filter_messages(messages: list[dict], bot_id: str = "0") -> list[dict]:
     so she sees the context she was replying to.
     """
     real = list(messages)
-    while real and str(real[0].get("author_id", "")) == bot_id:
+    while (real and real[0].get("message_id", 0) < SYNTHETIC_THRESHOLD
+           and bot_id != "0" and str(real[0].get("author_id", "")) == bot_id):
         real.pop(0)
     return real
 
 
-def format_message(m: dict) -> str:
-    msg_id = m.get("message_id", "")
-    is_synthetic = isinstance(msg_id, int) and msg_id >= SYNTHETIC_THRESHOLD
-    try:
-        ts = int(m.get("timestamp", 0))
-    except (TypeError, ValueError):
-        ts = 0
-    time_str = datetime.fromtimestamp(ts, tz=DISPLAY_TZ).strftime("%H:%M %Z") if ts else "??:??"
-    author = m.get("author", "?")
-    content = m.get("content", "").strip()
-    attachments = m.get("attachments", [])
-
-    # Synthetic system messages have meaningless 9e18-range IDs; label instead.
-    if is_synthetic:
-        return f"[{time_str}] {author} (system): {content}"
-
-    reply = m.get("reply_to")
-    if reply:
-        reply_author = reply.get("author", "?")
-        reply_content = reply.get("content", "").strip()
-        if len(reply_content) > 80:
-            reply_content = reply_content[:77] + "..."
-        lines = [f"[{time_str}] {author} (id:{msg_id}) [replying to {reply_author}: {reply_content}]: {content}"]
-    else:
-        lines = [f"[{time_str}] {author} (id:{msg_id}): {content}"]
-    for att in attachments:
-        lines.append(f"  attachment: {att}")
-    return "\n".join(lines)
-
-
 def main():
-    p = argparse.ArgumentParser(description="Fetch Discord messages")
-    p.add_argument("-n", "--count", type=int, help="Fetch last N messages (ignores watermark)")
-    p.add_argument("--all", action="store_true", help="Fetch all messages (ignores watermark)")
-    p.add_argument("--raw", action="store_true", help="Dump raw JSON")
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("-n", "--count", type=int, help="Inspect the latest N matches without marking read")
+    p.add_argument("--all", action="store_true", help="Inspect up to 200 recent messages")
+    p.add_argument("--raw", "--json", action="store_true", help="Return full JSON")
+    p.add_argument("--from", dest="author", help="Exact display name or user ID")
+    p.add_argument("--search", help="Case-insensitive literal text")
+    p.add_argument("--since", "--last", help="Time window, e.g. 30m, 2h or 7d")
+    p.add_argument("--id", help="Show the full message by ID")
+    p.add_argument("--files", action="store_true", help="Only messages with attachments")
+    p.add_argument("--context", type=int, help="Include up to 5 surrounding messages on each side")
+    p.add_argument("--history", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("query", nargs="?")
     args = p.parse_args()
-
+    if args.query is not None:
+        if not args.history or args.search is not None:
+            p.error("use --search TEXT")
+        args.search = args.query
+    if args.count is not None and not 1 <= args.count <= 200:
+        p.error("count must be 1 to 200")
+    filters = {key: getattr(args, key) for key in ("author", "search", "since", "id", "context")
+               if getattr(args, key) is not None}
+    if args.files:
+        filters["files"] = "true"
+    history = bool(filters or args.history or args.count or args.all)
+    if filters or args.history:
+        filters["history"] = "true"
+    if args.count or args.all:
+        filters["count"] = args.count or 200
     channel_id = os.environ.get("WENDY_CHANNEL_ID")
     if not channel_id:
-        print("Error: WENDY_CHANNEL_ID not set", file=sys.stderr)
-        sys.exit(1)
-
+        p.error("WENDY_CHANNEL_ID not set")
     port = os.environ.get("WENDY_PROXY_PORT", "8945")
-
-    params = []
-    if args.count:
-        params.append(f"count={args.count}")
-    if args.all:
-        params.append("all_messages=true")
-
-    query = ("?" + "&".join(params)) if params else ""
-    url = f"http://localhost:{port}/api/check_messages/{channel_id}{query}"
-
+    url = f"http://127.0.0.1:{port}/api/check_messages/{channel_id}"
+    if filters:
+        url += "?" + urllib.parse.urlencode(filters)
     req = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.getenv("WENDY_API_TOKEN", "")})
     try:
-        resp = urllib.request.urlopen(req)
-        data = json.loads(resp.read().decode())
-    except urllib.error.HTTPError as e:
-        print(f"Error ({e.code}): {e.read().decode()}", file=sys.stderr)
-        sys.exit(1)
-
+        with urllib.request.urlopen(req, timeout=30) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode(errors="replace")
+        try:
+            body = json.loads(body).get("error", body)
+        except ValueError:
+            pass
+        sys.exit(f"Error ({exc.code}): {body}")
+    except (OSError, ValueError) as exc:
+        sys.exit(f"Could not read messages: {exc}")
     if args.raw:
-        print(json.dumps(data, indent=2))
+        print(json.dumps(data, ensure_ascii=False))
         return
-
-    messages = data.get("messages", [])
-
-    # Use author_id to match only Wendy, not other bots on the server.
-    bot_id = os.environ.get("WENDY_BOT_USER_ID", "0")
-    real = filter_messages(messages, bot_id)
-
-    if not real:
-        print("(no new messages - nothing to respond to, your turn is complete)")
-        return
-
-    for m in real:
-        print(format_message(m))
-
-    more = data.get("more_pending", 0)
-    if more:
-        print(f"(+{more} more unread message(s) waiting - run msgs again to see them)")
+    messages = data["messages"]
+    if not history:
+        messages = filter_messages(messages, os.environ.get("WENDY_BOT_USER_ID", "0"))
+    if not messages:
+        print("No matching messages." if history else "No new messages.")
+    for message in messages:
+        preview = history and str(message["message_id"]) != args.id
+        print(format_message(message, preview=preview))
+    if data.get("more_pending"):
+        print(f"(+{data['more_pending']} more unread messages waiting - run msgs again)")
+    if data.get("more_matches"):
+        print("(Older matches omitted. Narrow the search or increase -n.)")
 
 
 if __name__ == "__main__":

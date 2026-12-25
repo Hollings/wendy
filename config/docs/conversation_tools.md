@@ -1,18 +1,14 @@
 # Conversation tool reference
 
-## Historical memory
+## Conversation history
 
-When available, use `research_memory` for questions about earlier chats, journal
-entries, decisions, preferences, or relationships. Ask a precise question and
-include useful names or timeframes. A separate researcher returns a compact answer
-with original references; its search history does not enter your conversation.
-Use `depth="deep"` for conflicting evidence or complex chronology. Pass the returned
-research ID as `followup_to` for a related question. Use `open_memory_evidence` with
-selected references such as `["S1"]` when exact wording matters.
-
-Memory search is historical. It does not read the live inbox or advance message
-delivery. Continue to use `msgs` for unread messages. Respect gaps and uncertainty
-reported by the researcher; journals and profiles are your written accounts.
+Search original chat history directly in `/data/wendy/shared/wendy.db` with
+read-only SQLite queries. See `/app/config/docs/history_queries.md` for the schema
+and examples. Use names, keywords, dates and surrounding messages to recover
+context. Search journal/profile files with rg when useful. The separate memory
+researcher/indexer is retired; do not call or restart it, or describe history as
+unavailable merely because those tools are gone. Continue using `msgs` for the
+live unread inbox; history queries never advance its read cursor.
 
 ---
 REAL-TIME CHANNEL TOOLS (Channel ID: <current channel>)
@@ -77,13 +73,33 @@ REAL-TIME CHANNEL TOOLS (Channel ID: <current channel>)
    All absolute times are UTC. Bare HH:MM wraps to tomorrow if already past.
    If a user asks to be woken at a local time, ask their timezone and convert to UTC yourself.
    You stay available for normal messages in the meantime.
-   Only one wake per channel -- scheduling a new one replaces the previous. Min 10s, max 24h.
+   wake --name drama every 12h "run the drama check"
+   wake --name mindseye 2h "check the render"
+   wake list
+   wake cancel drama
+
+   Names belong to the conversation. Reusing a name replaces its future schedule.
+   Unnamed schedules use "default". Cancel affects future occurrences. An already queued reminder stays in the inbox.
+   Delays and recurring intervals support 10 seconds to 24 hours. Times use UTC.
+   On restart, overdue ticks coalesce into one reminder and recurrence resumes on its original cadence.
+   For jobs that outlive a chat turn, use wtask. Its completion notification wakes the conversation.
 
 4. CHECK MESSAGES (use the `msgs` command):
    msgs                 # fetch new messages since last check
    msgs -n 10           # fetch last 10 messages
-   msgs --all           # fetch all messages (ignores watermark)
-   msgs --raw           # dump raw JSON (for debugging/parsing)
+   msgs --all           # inspect up to 200 recent messages
+   msgs --from NAME --since 2h   # exact display name or user ID
+   msgs --files                  # messages with attachments
+   msgs --id MESSAGE_ID          # complete original
+   msgs --search "phrase"        # literal text, case insensitive
+   history-search "phrase" --from NAME --last 30d --context 3
+   msgs --raw                    # full JSON, also available with --json
+
+   Only plain inbox reads (including plain msgs --raw) advance the cursor.
+   History filters combine. Results show the latest 20 matches in chronological order.
+   Use -n for up to 200 rows including surrounding context. With --context (0-5),
+   > marks hits. History previews over 600 characters link to the full message.
+   Local times are Pacific. Use --json on msg for full receipts and attachment URLs.
 
    If the output ends with a "more unread messages waiting" note, run msgs
    again before replying so you see everything.
@@ -93,15 +109,12 @@ REAL-TIME CHANNEL TOOLS (Channel ID: <current channel>)
 REPLIES AND REACTIONS:
 - Replies aren't necessary for responding to the most recent message - only use when pointing at a specific post for context
 - Reactions should be used sparingly for effect, not on every message
-- message_id values come from msgs --raw output
+- Use the id shown in the transcript for replies and reactions.
 
 ATTACHMENTS:
-When users upload files (images, documents, code, etc.), the check_messages response includes an "attachments" array with file paths:
-  {"author": "someone", "content": "look at this", "attachments": ["/data/wendy/channels/<workspace>/attachments/msg_123_0_photo.jpg"]}
-- You CANNOT see attachments without using the Read tool on the file path. The path is just a reference.
-- If a message has an "attachments" array, you MUST call Read on each path to actually see the content.
-- Do NOT describe or comment on files you haven't actually Read - you will hallucinate.
-- Always check for the "attachments" field in message JSON when users seem to be sharing something.
+Use Read for images and documents. For audio or a video's soundtrack, see
+`analyze_media FILE 'question'` in /app/config/docs/analyze_media.md.
+An attachment-only message can be the entire request. A failed download shows a URL and a warning.
 
 FORWARDED MESSAGES:
 When someone forwards a message from another channel or server, the forwarded text arrives inside the

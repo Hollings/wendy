@@ -3,7 +3,6 @@ import asyncio
 import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -55,7 +54,7 @@ async def test_worker_commands_through_http_preserve_result_and_acknowledgment(t
     script.write_text('''import json, pathlib, subprocess, sys
 helper = sys.argv[1]
 def call(*args):
-    result = subprocess.run([sys.executable, helper, *args], capture_output=True, text=True)
+    result = subprocess.run([sys.executable, helper, "--json", *args], capture_output=True, text=True)
     if result.returncode: raise RuntimeError(result.stderr)
     return json.loads(result.stdout)
 messages = call('inbox')['messages']
@@ -74,12 +73,11 @@ print(json.dumps({'type': 'result', 'result': 'Finished'}))
     runner = TaskRunner(store=store, beads=AsyncMock(), runtime=runtime)
     runner.channels = {'coding': 123}
     runner.available = True
-    monkeypatch.setattr(api_server, '_discord_bot', SimpleNamespace(_task_runner=runner))
     task = store.add(bd_id='e2e', queue='coding', origin_channel=999, source_session='thread',
                      title='Fixture work', description='Write the test output', context='Reference context',
                      workspace=str(queue), model='claude-haiku-4-5-20251001')
     store.tell(task['key'], 'Latest requirement')
-    server = TestServer(api_server.create_app())
+    server = TestServer(api_server.create_app(task_runner=runner))
     await server.start_server()
     monkeypatch.setenv('WENDY_PROXY_PORT', str(server.port))
     try:

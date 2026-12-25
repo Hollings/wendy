@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Send a Discord message via Wendy's internal API.
+"""Send a message via Wendy's internal API.
 
 Usage:
     msg "hello world"
@@ -20,14 +20,9 @@ import urllib.request
 
 
 def format_error_output(result):
-    """Render an error response, keeping any delivered messages visible.
-
-    A blocked send consumes the pending messages server-side -- this error
-    response is their ONLY delivery. A follow-up `msgs` reports nothing new,
-    so dropping new_messages/guidance here loses the messages permanently.
-    Returns the full JSON payload when extra context exists, otherwise a
-    plain one-line error.
-    """
+    """Preserve older servers' embedded inbox payloads and actionable guidance."""
+    if result.get("unread_pending") and not result.get("new_messages"):
+        return result["error"]
     if result.get("new_messages") or result.get("guidance"):
         return json.dumps(result, indent=2)
     return f"Error: {result['error']}"
@@ -49,11 +44,12 @@ def build_body(channel_id, content, files=None, reply=None, force=False):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Send a Discord message")
+    p = argparse.ArgumentParser(description="Send a message in this conversation")
     p.add_argument("content", nargs="*", help="Message content (reads stdin if omitted)")
     p.add_argument("-f", "--file", action="append", help="Attachment file path (repeatable)")
     p.add_argument("-r", "--reply", help="Reply to message ID")
     p.add_argument("--force", action="store_true", help="Skip new-message interrupt check")
+    p.add_argument("--json", action="store_true", help="Show the complete delivery receipt")
     args = p.parse_args()
 
     if args.content:
@@ -84,20 +80,23 @@ def main():
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.getenv("WENDY_API_TOKEN", "")},
     )
     try:
-        resp = urllib.request.urlopen(req)
+        resp = urllib.request.urlopen(req, timeout=90)
         result = json.loads(resp.read().decode())
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+            sys.exit(int(bool(result.get("error"))))
         if result.get("error"):
             print(format_error_output(result), file=sys.stderr)
             sys.exit(1)
-        # Echo back what Discord actually delivered
-        msg_id = result.get("message_id", "?")
-        delivered = result.get("content", "")
-        if delivered:
-            print(f"Sent (id={msg_id}): {delivered}")
-        # Show attachment confirmation
-        for att in result.get("attachments", []):
-            size_kb = att.get("size", 0) / 1024
-            print(f"  Attachment: {att.get('filename')} ({size_kb:.1f} KB) {att.get('url')}")
+        files = result.get("attachments", [])
+        receipt = f"Sent #{result.get('message_id', '?')}"
+        if files:
+            receipt += f" | {len(files)} attachment(s)"
+        print(receipt)
+        if "content" in result and result["content"] != content:
+            print("Delivered text:", result["content"])
+        if result.get("unread_pending"):
+            print("Unread messages waiting. Use msgs.")
         # Surface queued messages (especially important with --force)
         new_msgs = result.get("new_messages", [])
         if new_msgs:
@@ -107,10 +106,12 @@ def main():
         try:
             error_json = json.loads(error_body)
             # Print the full response so Claude can see new_messages guidance
-            print(json.dumps(error_json, indent=2))
+            print(json.dumps(error_json) if args.json else format_error_output(error_json), file=sys.stderr)
         except json.JSONDecodeError:
             print(f"Error ({e.code}): {error_body}", file=sys.stderr)
         sys.exit(1)
+    except (OSError, ValueError) as exc:
+        sys.exit(f"Send outcome uncertain ({exc}). Check msgs -n 10 before retrying.")
 
 
 if __name__ == "__main__":

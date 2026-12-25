@@ -83,20 +83,20 @@ def test_get_journal_listing_for_nudge_empty(tmp_path):
     assert result == ""
 
 
-def test_get_beads_warning_for_nudge_includes_quota_when_idle():
+def test_get_beads_warning_for_nudge_silent_when_idle():
     store = mock.Mock()
-    store.list.return_value = []
+    store.pending_summary.return_value = []
     store.models.return_value = {"models": [{"name": "fable", "remaining": 3, "limit": 3}],
                                  "resets_at": "2026-09-07T00:00:00-07:00"}
     with mock.patch("wendy.task_store.TaskStore", return_value=store):
         result = get_beads_warning_for_nudge("general")
-    assert "none pending" in result
-    assert "fable: 3/3 remaining" in result
+    assert result == ""
+    store.models.assert_not_called()
 
 
 def test_get_beads_warning_for_nudge_with_active_tasks():
     store = mock.Mock()
-    store.list.return_value = [
+    store.pending_summary.return_value = [
         {"bd_id": "task-1", "title": "Do something", "phase": "running"},
         {"bd_id": "task-3", "title": "Another task", "phase": "quota_wait"},
     ]
@@ -139,6 +139,23 @@ def test_build_system_prompt_integration(tmp_path):
     assert "Topic info" in result
     assert "Anchor info" in result
     assert "JOURNAL" in result
+
+
+def test_delegation_guidance_is_scoped_to_task_enabled_channels(tmp_path, monkeypatch):
+    monkeypatch.setenv("SYSTEM_PROMPT_FILE", str(tmp_path / "missing"))
+    monkeypatch.setattr("wendy.prompt._load_fragment_context", lambda *args: {})
+    monkeypatch.setattr("wendy.prompt.journal_dir", lambda _: tmp_path)
+    for name, mode in (("chat", "chat"), ("coding", "full")):
+        cfg = {"name": name, "_folder": name, "mode": mode, "beads_enabled": True}
+        prompt = build_system_prompt(123, cfg)
+        assert prompt.count("Delegate coding by default") == 1
+        assert "tokens" in prompt and "cost of running this server" in prompt
+        assert "quick lookups, simple scripts and immediate checks" in prompt
+        assert "more than a few turns" in prompt and "across chat replies" in prompt
+        assert "hand off your findings" in prompt
+        assert "Only you publish sites and games on wendy.monster" in prompt
+        assert "use wssh yourself" in prompt and "wssh put ALIAS LOCAL REMOTE" in prompt
+        assert "wtask" not in build_system_prompt(123, dict(cfg, beads_enabled=False))
 
 
 def test_build_system_prompt_thread(tmp_path):

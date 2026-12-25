@@ -1,10 +1,35 @@
 # Wendy v2
 
-A Discord bot powered by Claude Code CLI. When someone sends a message in a whitelisted channel, the bot spawns a `claude` subprocess that reads messages, runs tools (shell, files, web), and sends replies back through an internal HTTP API.
+Discord and Colibri are adapters for one [Wendy runtime](wendy/runtime.py).
+Each installation runs in a separate process with its own archive, workspaces,
+sessions and credentials. Discord is the default. See [Isolated installations](docs/isolated-installations.md)
+for Colibri. The setup below covers the existing production deployment.
 
-The unusual part: Wendy doesn't call the Anthropic API. She runs the `claude` command-line tool as a child process, giving her Claude Code's full capabilities (shell, file I/O, web search, code execution) as native Discord abilities.
+### Check both installations
 
-See [DESIGN.md](DESIGN.md) for architecture details.
+Run `python scripts/fleet.py` from the checkout to compare the Python source
+fingerprint against the running production container on `DEPLOY_HOST` and
+the local project at `~/wendy-colibri`. It also reports HTTP health, running
+turns and scheduled wake counts. It exits nonzero on drift or an unavailable
+installation. Use `--local DIR` repeatedly for other local projects, or
+`--server-only` or `--local-only` to check one host. This is a read-only
+check. It doesn't compare prompts, the Node SDK, container dependencies
+or credentials, or prove that a chat service is delivering messages.
+
+### Where to make a change
+
+* [Runtime](wendy/runtime.py) owns triggers, interruptions, backlog draining,
+  timeout continuations, recovery timers and service lifetimes. The
+  [engine](wendy/conversation.py) owns a single turn and settles inbox reads
+  and accepted sends before a replacement can start.
+* [Profiles](wendy/profiles.py) select prompts, model options and tools.
+  [Notifications](wendy/notifications.py) delivers scheduled wakes, worker
+  results and webhook events. Extra HTTP tools require explicit opt-in.
+* [Discord](wendy/discord_client.py) and the [subprocess adapter](wendy/platforms/remote.py)
+  translate platform events and provide [outbound channels](wendy/platforms/__init__.py).
+  Keep native IDs, transport limits, SDK calls and role or presence changes here.
+* Run `python -m pytest tests/test_shared_runtime.py` to exercise the same
+  inbox and send flow on both adapters without contacting a chat service or model.
 
 ---
 
@@ -46,6 +71,8 @@ Edit `.env` and fill in:
 ```
 
 Modes: `chat` (limited tools, no task system) or `full` (everything). Models: `opus`, `sonnet`, `haiku`.
+
+Project sessions can use [managed SSH connections](docs/remote-workspaces.md) with Astra and Sol.
 
 ### 2. Run locally
 

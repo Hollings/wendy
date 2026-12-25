@@ -12,8 +12,10 @@ import threading
 import time
 from pathlib import Path
 
+from .message_routing import ignores_conversation
 from .models import Notification, SessionInfo
 from .paths import DB_PATH as DEFAULT_DB_PATH
+from .schema import initialize_schema
 
 _LOG = logging.getLogger(__name__)
 
@@ -39,163 +41,17 @@ class StateManager:
                 timeout=30.0,
             )
             self._local.conn.row_factory = sqlite3.Row
+            self._local.conn.create_function("ignores_conversation", 1, ignores_conversation, deterministic=True)
             self._local.conn.execute("PRAGMA journal_mode=WAL")
 
         if not self._initialized:
             with self._lock:
                 if not self._initialized:
-                    self._init_schema(self._local.conn)
+                    initialize_schema(self._local.conn)
+                    _LOG.info("Schema initialized at %s", self.db_path)
                     self._initialized = True
 
         return self._local.conn
-
-    def _init_schema(self, conn: sqlite3.Connection) -> None:
-        """Initialize database schema. THIS IS THE ONLY SCHEMA DEFINITION."""
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS channel_sessions (
-                channel_id INTEGER PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                folder TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                last_used_at INTEGER,
-                message_count INTEGER DEFAULT 0,
-                total_input_tokens INTEGER DEFAULT 0,
-                total_output_tokens INTEGER DEFAULT 0,
-                total_cache_read_tokens INTEGER DEFAULT 0,
-                total_cache_create_tokens INTEGER DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS channel_last_seen (
-                channel_id INTEGER PRIMARY KEY,
-                last_message_id INTEGER NOT NULL,
-                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS conversation_environment (
-                channel_id INTEGER PRIMARY KEY,
-                message_delivery TEXT NOT NULL DEFAULT 'manual',
-                keep_warm INTEGER NOT NULL DEFAULT 1
-            );
-
-            CREATE TABLE IF NOT EXISTS message_history (
-                message_id INTEGER PRIMARY KEY,
-                channel_id INTEGER NOT NULL,
-                guild_id INTEGER,
-                author_id INTEGER,
-                author_nickname TEXT,
-                is_bot INTEGER DEFAULT 0,
-                is_webhook INTEGER DEFAULT 0,
-                content TEXT,
-                timestamp INTEGER,
-                attachment_urls TEXT,
-                reply_to_id INTEGER,
-                delivered INTEGER DEFAULT 0,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_message_history_channel
-                ON message_history(channel_id, message_id);
-
-            CREATE TABLE IF NOT EXISTS memory_outbox (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                message_id INTEGER NOT NULL, channel_id INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS memory_export_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS memory_audit_seen (
-                run_id TEXT NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(run_id,message_id)
-            );
-            CREATE TRIGGER IF NOT EXISTS memory_insert AFTER INSERT ON message_history
-            WHEN NEW.message_id < 9000000000000000000 BEGIN
-                INSERT INTO memory_outbox(message_id,channel_id) VALUES (NEW.message_id,NEW.channel_id);
-            END;
-            CREATE TRIGGER IF NOT EXISTS memory_edit AFTER UPDATE OF content,attachment_urls,author_nickname,
-                timestamp,reply_to_id ON message_history
-            WHEN NEW.message_id < 9000000000000000000 BEGIN
-                INSERT INTO memory_outbox(message_id,channel_id) VALUES (NEW.message_id,NEW.channel_id);
-            END;
-            CREATE TRIGGER IF NOT EXISTS memory_delete AFTER DELETE ON message_history
-            WHEN OLD.message_id < 9000000000000000000 BEGIN
-                INSERT INTO memory_outbox(message_id,channel_id) VALUES (OLD.message_id,OLD.channel_id);
-            END;
-
-            CREATE TABLE IF NOT EXISTS notifications (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                type TEXT NOT NULL,
-                source TEXT NOT NULL,
-                channel_id INTEGER,
-                title TEXT NOT NULL,
-                payload TEXT,
-                seen_by_wendy INTEGER DEFAULT 0,
-                seen_by_proxy INTEGER DEFAULT 0,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_notifications_unseen_wendy
-                ON notifications(seen_by_wendy) WHERE seen_by_wendy = 0;
-            CREATE INDEX IF NOT EXISTS idx_notifications_unseen_proxy
-                ON notifications(seen_by_proxy) WHERE seen_by_proxy = 0;
-
-            CREATE TABLE IF NOT EXISTS thread_registry (
-                thread_id INTEGER PRIMARY KEY,
-                parent_channel_id INTEGER NOT NULL,
-                folder_name TEXT NOT NULL,
-                thread_name TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS usage_state (
-                key TEXT PRIMARY KEY,
-                value INTEGER NOT NULL,
-                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS bash_tool_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT,
-                command TEXT NOT NULL,
-                description TEXT,
-                cwd TEXT,
-                exit_code INTEGER,
-                output TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_bash_tool_log_session
-                ON bash_tool_log(session_id);
-            CREATE INDEX IF NOT EXISTS idx_bash_tool_log_created
-                ON bash_tool_log(created_at);
-
-            CREATE TABLE IF NOT EXISTS session_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                channel_id INTEGER NOT NULL,
-                session_id TEXT NOT NULL,
-                folder TEXT NOT NULL,
-                started_at INTEGER NOT NULL,
-                ended_at INTEGER,
-                message_count INTEGER DEFAULT 0,
-                total_input_tokens INTEGER DEFAULT 0,
-                total_output_tokens INTEGER DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_session_history_channel
-                ON session_history(channel_id, started_at);
-        """)
-        conn.commit()
-        # Migrations for columns added after initial deploy
-        from .task_store import TASK_SCHEMA
-        conn.executescript(TASK_SCHEMA)
-        try:
-            conn.execute("ALTER TABLE thread_registry ADD COLUMN thread_name TEXT")
-            conn.commit()
-        except Exception:
-            pass  # column already exists
-        try:
-            # `delivered` tracks synthetic messages handed to the CLI this turn but
-            # not yet committed (deleted). Lets a crashed turn re-read them.
-            conn.execute("ALTER TABLE message_history ADD COLUMN delivered INTEGER DEFAULT 0")
-            conn.commit()
-        except Exception:
-            pass  # column already exists
-        _LOG.info("Schema initialized at %s", self.db_path)
 
     # =========================================================================
     # Session Management
@@ -312,6 +168,11 @@ class StateManager:
 
     def update_last_seen(self, channel_id: int, message_id: int) -> None:
         conn = self._get_conn()
+        # A later text/bot message must not move the cursor past an image
+        # whose download is still in progress.
+        pending = self.attachment_delivery_limit(channel_id)
+        if pending is not None:
+            message_id = min(message_id, pending - 1)
         conn.execute(
             """
             INSERT OR REPLACE INTO channel_last_seen (channel_id, last_message_id, updated_at)
@@ -320,6 +181,23 @@ class StateManager:
             (channel_id, message_id)
         )
         conn.commit()
+
+    def consume_inbox(self, channel_id: int, real_id: int | None, synthetic_ids: list[int]) -> None:
+        """Commit one delivery atomically. A delayed ack cannot undo a newer read."""
+        conn = self._get_conn()
+        with conn:
+            if real_id is not None:
+                conn.execute("""
+                    INSERT INTO channel_last_seen(channel_id, last_message_id, updated_at)
+                    VALUES (?, min(?, COALESCE((SELECT min(message_id)-1
+                        FROM pending_message_attachments WHERE channel_id=?), ?)), CURRENT_TIMESTAMP)
+                    ON CONFLICT(channel_id) DO UPDATE SET
+                        last_message_id=excluded.last_message_id, updated_at=excluded.updated_at
+                    WHERE excluded.last_message_id > channel_last_seen.last_message_id
+                """, (channel_id, real_id, channel_id, real_id))
+            if synthetic_ids:
+                conn.executemany("UPDATE message_history SET delivered=1 WHERE channel_id=? AND message_id=?",
+                                 ((channel_id, mid) for mid in synthetic_ids))
 
     def reset_last_seen(self, channel_id: int) -> None:
         """Delete the last-seen watermark so the next check_messages returns recent history."""
@@ -361,6 +239,11 @@ class StateManager:
              int(is_bot), int(is_webhook), content, timestamp, attachment_urls, reply_to_id)
         )
         conn.commit()
+
+    def has_archived_message(self, message_id: int) -> bool:
+        return self._get_conn().execute(
+            'SELECT 1 FROM message_history WHERE message_id=?', (message_id,),
+        ).fetchone() is not None
 
     def update_message_content(self, message_id: int, content: str) -> None:
         """Update message content (for edits)."""
@@ -460,7 +343,27 @@ class StateManager:
             f"DELETE FROM message_history WHERE message_id IN ({placeholders})",
             message_ids
         )
+        conn.execute(f"DELETE FROM pending_message_attachments WHERE message_id IN ({placeholders})", message_ids)
         conn.commit()
+
+    def begin_attachment_download(self, channel_id: int, message_id: int) -> None:
+        conn = self._get_conn()
+        conn.execute('INSERT OR IGNORE INTO pending_message_attachments VALUES (?, ?)', (message_id, channel_id))
+        conn.commit()
+
+    def finish_attachment_download(self, message_id: int) -> None:
+        conn = self._get_conn()
+        conn.execute('DELETE FROM pending_message_attachments WHERE message_id=?', (message_id,))
+        conn.commit()
+
+    def pending_attachment_downloads(self) -> list[dict]:
+        return [dict(row) for row in self._get_conn().execute(
+            'SELECT channel_id, message_id FROM pending_message_attachments ORDER BY message_id')]
+
+    def attachment_delivery_limit(self, channel_id: int) -> int | None:
+        return self._get_conn().execute(
+            'SELECT MIN(message_id) FROM pending_message_attachments WHERE channel_id=?', (channel_id,)
+        ).fetchone()[0]
 
     # -------------------------------------------------------------------------
     # Synthetic-message delivery lifecycle (crash-safe consumption)
@@ -492,7 +395,7 @@ class StateManager:
     ) -> None:
         """Delete this channel's delivered synthetics after a successful turn."""
         conn = self._get_conn()
-        conn.execute('''UPDATE notifications SET seen_by_wendy=1 WHERE source='task_runner'
+        conn.execute('''UPDATE notifications SET seen_by_wendy=1 WHERE source IN ('task_runner','wake_scheduler')
             AND id IN (SELECT message_id - ? FROM message_history
                        WHERE channel_id=? AND delivered=1 AND message_id>=?)''',
                      (synthetic_id_threshold, channel_id, synthetic_id_threshold))
@@ -560,17 +463,18 @@ class StateManager:
             WHERE channel_id = ?
               AND message_id < ?
               AND author_id != ?
-              AND (content IS NULL OR (content NOT LIKE '!%' AND content NOT LIKE '-%'))
+              AND NOT ignores_conversation(content)
+              AND message_id < COALESCE((SELECT MIN(message_id) FROM pending_message_attachments WHERE channel_id=?), 9000000000000000000)
         """
         if last_seen is not None:
             row = conn.execute(
                 base + " AND message_id > ?",
-                (channel_id, synthetic_id_threshold, bot_user_id, last_seen),
+                (channel_id, synthetic_id_threshold, bot_user_id, channel_id, last_seen),
             ).fetchone()
         else:
             row = conn.execute(
                 base,
-                (channel_id, synthetic_id_threshold, bot_user_id),
+                (channel_id, synthetic_id_threshold, bot_user_id, channel_id),
             ).fetchone()
         return int(row[0]) if row else 0
 
@@ -581,6 +485,7 @@ class StateManager:
     _MESSAGE_QUERY_COLUMNS = """
         m.message_id, m.author_id, m.is_bot, m.author_nickname, m.content, m.timestamp,
         m.reply_to_id,
+        m.attachment_urls,
         r.author_nickname as reply_author,
         r.content as reply_content
     """
@@ -588,9 +493,12 @@ class StateManager:
     _MESSAGE_QUERY_BASE = f"""
         SELECT {_MESSAGE_QUERY_COLUMNS}
         FROM message_history m
-        LEFT JOIN message_history r ON m.reply_to_id = r.message_id
+        LEFT JOIN message_history r ON m.reply_to_id = r.message_id AND r.channel_id = m.channel_id
         WHERE m.channel_id = ?
-        AND (m.content IS NULL OR (m.content NOT LIKE '!%' AND m.content NOT LIKE '-%'))
+        AND NOT ignores_conversation(m.content)
+        AND (m.message_id >= 9000000000000000000 OR m.message_id < COALESCE(
+            (SELECT MIN(p.message_id) FROM pending_message_attachments p WHERE p.channel_id=m.channel_id),
+            9000000000000000000))
     """
 
     @staticmethod
@@ -616,6 +524,16 @@ class StateManager:
         }
         if attachment_paths:
             msg["attachments"] = attachment_paths
+        elif row['attachment_urls']:
+            # Failed downloads remain visibly attached, rather than silently
+            # presenting the message as text-only.
+            try:
+                urls = json.loads(row['attachment_urls'])
+            except (TypeError, ValueError):
+                urls = []
+            if urls:
+                msg['attachment_urls'] = urls
+                msg['attachment_note'] = 'Attachments were supplied but local downloads are unavailable. Do not assume no file was attached.'
         if row["reply_to_id"] and row["reply_author"]:
             msg["reply_to"] = {
                 "message_id": row["reply_to_id"],
@@ -623,6 +541,40 @@ class StateManager:
                 "content": row["reply_content"] or "",
             }
         return msg
+
+    def search_history(self, channel_id: int, *, limit: int, context: int = 0,
+                       author: str = "", search: str = "", since: int = 0,
+                       message_id: int | None = None, files: bool = False):
+        """Read real messages only. Context can cross filters, never conversation boundaries."""
+        conn = self._get_conn()
+        conn.create_function("casefold", 1, lambda value: (value or "").casefold(), deterministic=True)
+        base = self._MESSAGE_QUERY_BASE + " AND m.message_id < 9000000000000000000"
+        query = base
+        params = [channel_id]
+        if message_id is not None:
+            query += " AND m.message_id=?"
+            params.append(message_id)
+        if author:
+            query += " AND (casefold(m.author_nickname)=? OR CAST(m.author_id AS TEXT)=?)"
+            params.extend((author.casefold(), author))
+        if since:
+            query += " AND m.timestamp>=?"
+            params.append(since)
+        if search:
+            query += " AND instr(casefold(m.content),?)>0"
+            params.append(search.casefold())
+        if files:
+            query += " AND m.attachment_urls IS NOT NULL AND m.attachment_urls NOT IN ('', '[]', 'null')"
+        matches = conn.execute(query + " ORDER BY m.message_id DESC LIMIT ?", (*params, limit + 1)).fetchall()
+        rows = {r["message_id"]: r for r in matches[:limit]}
+        hits = set(rows)
+        if context:
+            for mid in hits:
+                for clause in (" < ? ORDER BY m.message_id DESC", " > ? ORDER BY m.message_id ASC"):
+                    neighbors = base + " AND m.message_id" + clause + " LIMIT ?"
+                    for r in conn.execute(neighbors, (channel_id, mid, context)):
+                        rows[r["message_id"]] = r
+        return [rows[mid] for mid in sorted(rows)], hits, len(matches) > limit
 
     def fetch_messages(
         self,
@@ -717,6 +669,7 @@ class StateManager:
         self,
         channel_id: int,
         bot_user_id: int,
+        ignored: tuple[int, ...] = (),
     ) -> bool:
         """Return True if the channel has messages newer than last_seen.
 
@@ -728,29 +681,15 @@ class StateManager:
             conn = self._get_conn()
             last_seen = self.get_last_seen(channel_id)
 
-            if last_seen:
-                query = """
-                    SELECT EXISTS(
-                        SELECT 1 FROM message_history
-                        WHERE channel_id = ? AND message_id > ?
-                          AND author_id != ?
-                          AND (content IS NULL OR (content NOT LIKE '!%' AND content NOT LIKE '-%'))
-                        LIMIT 1
-                    )
-                """
-                params: tuple = (channel_id, last_seen, bot_user_id)
-            else:
-                query = """
-                    SELECT EXISTS(
-                        SELECT 1 FROM message_history
-                        WHERE channel_id = ?
-                          AND author_id != ?
-                          AND (content IS NULL OR (content NOT LIKE '!%' AND content NOT LIKE '-%'))
-                        LIMIT 1
-                    )
-                """
-                params = (channel_id, bot_user_id)
-            return bool(conn.execute(query, params).fetchone()[0])
+            return bool(conn.execute("""
+                SELECT EXISTS(SELECT 1 FROM message_history
+                    WHERE channel_id=? AND message_id>? AND author_id!=? AND delivered=0
+                    AND author_id NOT IN (SELECT value FROM json_each(?))
+                    AND NOT ignores_conversation(content)
+                    AND (message_id >= 9000000000000000000 OR message_id < COALESCE(
+                        (SELECT MIN(message_id) FROM pending_message_attachments WHERE channel_id=?),
+                        9000000000000000000)))
+            """, (channel_id, last_seen or 0, bot_user_id, json.dumps(ignored), channel_id)).fetchone()[0])
         except Exception as e:
             _LOG.error("Error checking pending messages: %s", e)
             return True
@@ -758,6 +697,59 @@ class StateManager:
     # =========================================================================
     # Notifications
     # =========================================================================
+
+    def set_wake(self, channel_id, name, message, due_at, interval_seconds):
+        conn = self._get_conn()
+        with conn:
+            conn.execute("INSERT OR REPLACE INTO scheduled_wakes VALUES (?,?,?,?,?)",
+                         (channel_id, name, message, due_at, interval_seconds))
+
+    def list_wakes(self, channel_id):
+        return [dict(row) for row in self._get_conn().execute(
+            "SELECT name,message,due_at,interval_seconds FROM scheduled_wakes WHERE channel_id=? ORDER BY due_at,name",
+            (channel_id,))]
+
+    def cancel_wake(self, channel_id, name):
+        conn = self._get_conn()
+        with conn:
+            return conn.execute("DELETE FROM scheduled_wakes WHERE channel_id=? AND name=?",
+                                (channel_id, name)).rowcount > 0
+
+    def queue_due_wakes(self, now: int) -> set[int]:
+        """Commit the occurrence and its next deadline together, coalescing overdue ticks."""
+        conn = self._get_conn()
+        ready = set()
+        if not conn.execute("SELECT 1 FROM scheduled_wakes WHERE due_at<=? LIMIT 1", (now,)).fetchone():
+            return ready
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for row in conn.execute("SELECT * FROM scheduled_wakes WHERE due_at<=?", (now,)).fetchall():
+                key = (row["channel_id"], row["name"])
+                existing = conn.execute("""SELECT id FROM notifications WHERE seen_by_wendy=0
+                    AND source='wake_scheduler' AND channel_id=? AND title=?
+                    AND json_extract(payload,'$.message')=? LIMIT 1""", (*key, row["message"])).fetchone()
+                if existing:
+                    ready.add(existing["id"])
+                else:
+                    ready.add(conn.execute("""INSERT INTO notifications
+                        (type,source,channel_id,title,payload,seen_by_proxy)
+                        VALUES ('scheduled_wake','wake_scheduler',?,?,?,1)""",
+                        (*key, json.dumps({"message": row["message"]}))).lastrowid)
+                interval = row["interval_seconds"]
+                if interval:
+                    due = row["due_at"]
+                    next_due = due + ((now - due) // interval + 1) * interval
+                    conn.execute("UPDATE scheduled_wakes SET due_at=? WHERE channel_id=? AND name=?",
+                                 (next_due, *key))
+                else:
+                    conn.execute("DELETE FROM scheduled_wakes WHERE channel_id=? AND name=?", key)
+        return ready
+
+    def mark_wake_failure_reported(self, notice_id):
+        conn = self._get_conn()
+        with conn:
+            conn.execute("""UPDATE notifications SET payload=json_set(payload,'$.reported',1)
+                WHERE id=? AND source='wake_scheduler'""", (notice_id,))
 
     def add_notification(
         self,
@@ -834,7 +826,7 @@ class StateManager:
         conn.execute(
             """
             DELETE FROM notifications
-            WHERE NOT (source = 'task_runner' AND seen_by_wendy = 0) AND id NOT IN (
+            WHERE NOT (source IN ('task_runner','wake_scheduler') AND seen_by_wendy = 0) AND id NOT IN (
                 SELECT id FROM notifications
                 ORDER BY created_at DESC
                 LIMIT ?
@@ -844,14 +836,14 @@ class StateManager:
         )
         conn.commit()
 
-    def materialize_task_notification(self, notification_id: int, channel_id: int, content: str) -> bool:
+    def materialize_task_notification(self, notification_id: int, channel_id: int, content: str, author: str = "Task System") -> bool:
         """Idempotent delivery; acknowledgment waits for a successful Wendy turn.
 
         Returns whether the message still needs to be consumed. Rollback of a
         failed turn makes it eligible for waking again, including after restart.
         """
         message_id = 9_000_000_000_000_000_000 + notification_id
-        self.insert_message(message_id, channel_id, None, 0, 'Task System', False, content, int(time.time()))
+        self.insert_message(message_id, channel_id, None, 0, author, False, content, int(time.time()))
         row = self._get_conn().execute('SELECT delivered FROM message_history WHERE message_id=?', (message_id,)).fetchone()
         return row is not None and not row['delivered']
 

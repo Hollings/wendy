@@ -28,21 +28,16 @@ if os.name == "posix" and os.getuid() == 0:
 # =============================================================================
 # Model Map (single definition, used everywhere)
 #
-# Values are what gets passed to ``claude --model``. A bare CLI alias
-# (``opus``/``sonnet``/``haiku``) resolves to the newest release of that
-# family at run time, so it never goes stale. ``fable`` stays pinned on
-# purpose: the daily task quota is keyed on that family and
-# config/docs/bd_usage.md documents the explicit ID.
+# Values are passed to ``claude --model``. Sonnet and Haiku follow the CLI
+# aliases. Pin Opus because the alias can lag a release. Fable is pinned
+# to the model documented in config/docs/bd_usage.md.
 # =============================================================================
 
 MODEL_MAP: dict[str, str] = {
     "fable": "claude-fable-5-1",
-    # Pinned: the CLI's bare "opus" alias lagged a release behind (2.1.263 still
-    # resolved it to claude-opus-5 after Opus 5.5 shipped on 2026-09-22), so the
-    # explicit ID is the only way to guarantee which Opus runs. Bump on release.
-    "opus": "claude-opus-5-5",
-    "sonnet": "sonnet",  # latest Sonnet (claude-sonnet-5 as of 2026-09-08)
-    "haiku": "haiku",    # latest Haiku (claude-haiku-4-5 as of 2026-09-08)
+    "opus": "claude-opus-5-6",
+    "sonnet": "sonnet",
+    "haiku": "haiku",
 }
 
 # =============================================================================
@@ -173,8 +168,8 @@ def resolve_model(model_shorthand: str | None, *, allow_env_override: bool = Tru
     """
     # Global override: force all channels to a specific model via the
     # WENDY_MODEL_OVERRIDE env var (e.g. "fable"). Bypassed when an explicit
-    # model_override is passed (e.g. the overload-retry path), so fallbacks
-    # to opus still work. Unset the env var to return channels to their configs.
+    # model_override is passed (e.g. the overload-retry path), so retries
+    # can retain the selected model. Unset the env var to return channels to their configs.
     if allow_env_override:
         override = os.environ.get("WENDY_MODEL_OVERRIDE")
         if override:

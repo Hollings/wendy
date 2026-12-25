@@ -33,7 +33,7 @@ def _encode_path_for_claude(path: Path) -> str:
 
     Claude CLI encodes the working directory path by replacing '/' with '-'.
     """
-    return str(path).replace("/", "-")
+    return path.as_posix().replace("/", "-")
 
 
 # =============================================================================
@@ -72,6 +72,9 @@ def claude_md_path(channel_name: str) -> Path:
 
 
 def attachments_dir(channel_name: str) -> Path:
+    if os.getenv("WENDY_PLATFORM", "discord") != "discord":
+        # The unprivileged CLI can read but cannot replace the download directory.
+        return SHARED_DIR / "attachments" / channel_name
     return channel_dir(channel_name) / "attachments"
 
 
@@ -123,3 +126,8 @@ def ensure_shared_dirs() -> None:
     SHARED_DIR.mkdir(parents=True, exist_ok=True)
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     FRAGMENTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def folder_for_config(config: dict) -> str:
+    """Return the workspace folder name for a channel or thread config."""
+    return config.get("_folder") or config.get("name", "default")

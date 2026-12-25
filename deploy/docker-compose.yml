@@ -7,6 +7,9 @@ services:
       dockerfile: deploy/Dockerfile
     container_name: wendy
     init: true
+    # discord.py uses asyncio.run. SIGINT runs close() and releases the task lease.
+    stop_signal: SIGINT
+    stop_grace_period: 30s
     restart: unless-stopped
     command: ["python", "-m", "wendy"]
     network_mode: host
@@ -15,6 +18,7 @@ services:
       - claude_config:/root/.claude
       - /srv/secrets/wendy:/secrets:ro
       - /srv/wendy-v2/config:/app/config:ro
+      - /srv/wendy-v3/.auth:/run/wendy-auth
       - /var/run/docker.sock:/var/run/docker.sock
     env_file:
       - /srv/secrets/wendy/bot.env
@@ -27,6 +31,10 @@ services:
       - ORCHESTRATOR_CONCURRENCY=3
       - WENDY_WEB_URL=http://localhost:8910
       - WENDY_PUBLIC_URL=https://wendy.monster
+      - WENDY_CHATGPT_FALLBACK=1
+      - WENDY_CHATGPT_AUTH_FILE=/run/wendy-auth/chatgpt.json
+      - WENDY_PERSISTENT_CLIENTS=0
+      - WENDY_MEMORY_ENABLED=false
 
   web:
     build:
@@ -43,6 +51,7 @@ services:
       - /srv/wendy-games/data:/data/games
       - wendy_data:/data/wendy
       - claude_config:/data/claude:ro
+      - /srv/wendy-v3/brain-ui:/app/static/brain:ro
       - /var/run/docker.sock:/var/run/docker.sock
     env_file:
       - /srv/secrets/wendy/sites.env

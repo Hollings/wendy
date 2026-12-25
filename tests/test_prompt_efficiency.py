@@ -70,9 +70,10 @@ def test_boundary_dispatches_only_to_matching_role(monkeypatch):
         assert main.call_count == 1
 
 
-def test_stop_has_no_memory_hooks_and_keeps_image_analysis():
+def test_stop_has_no_memory_hooks_and_media_is_on_demand():
     config = json.loads((Path(__file__).resolve().parents[1] / 'config/claude_settings.json').read_text())
     stop = config['hooks']['Stop']
     assert len(stop) == 1
     assert 'boundary.py' in stop[0]['hooks'][0]['command']
-    assert any('remind_analyze_file.sh' in hook['command'] for entry in config['hooks']['PostToolUse'] for hook in entry['hooks'])
+    assert 'remind_analyze_file' not in json.dumps(config)
+    assert 'analyze_media' in prompt.TOOL_INSTRUCTIONS_TEMPLATE

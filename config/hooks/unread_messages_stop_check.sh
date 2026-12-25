@@ -37,7 +37,7 @@ if [ ! -f "$DB" ]; then
   exit 0
 fi
 
-if ! command -v sqlite3 >/dev/null 2>&1; then
+if ! command -v python3 >/dev/null 2>&1; then
   exit 0
 fi
 
@@ -45,29 +45,26 @@ BOT_ID="${WENDY_BOT_USER_ID:-0}"
 if ! [[ "$BOT_ID" =~ ^[0-9]+$ ]]; then
   BOT_ID=0
 fi
-SYNTH_THRESHOLD=9000000000000000000
+# Use the same command/opt-out rule as Discord and the conversation inbox.
+# Read-only: a missing watermark means no meaningful unread queue yet.
+COUNT=$(PYTHONPATH="/app${PYTHONPATH:+:$PYTHONPATH}" python3 - "$DB" "$CHANNEL_ID" "$BOT_ID" 2>/dev/null <<'PY'
+import sqlite3
+import sys
+from pathlib import Path
+from wendy.message_routing import ignores_conversation
 
-# A channel with no watermark row has no meaningful "unread" concept -- after
-# !clear (which deletes the watermark) counting from -1 would report the
-# channel's ENTIRE history as unread. Fail open until the first read re-seats
-# the cursor.
-LAST_SEEN=$(sqlite3 "$DB" "
-  SELECT last_message_id FROM channel_last_seen WHERE channel_id = $CHANNEL_ID;
-" 2>/dev/null)
-if ! [[ "$LAST_SEEN" =~ ^[0-9]+$ ]]; then
-  exit 0
-fi
-
-# Count unread real messages: newer than the seen cursor, below the synthetic
-# threshold, not from the bot, and not a bot command (! or - prefix).
-COUNT=$(sqlite3 "$DB" "
-  SELECT COUNT(*) FROM message_history
-  WHERE channel_id = $CHANNEL_ID
-    AND message_id < $SYNTH_THRESHOLD
-    AND message_id > $LAST_SEEN
-    AND author_id != $BOT_ID
-    AND (content IS NULL OR (content NOT LIKE '!%' AND content NOT LIKE '-%'));
-" 2>/dev/null)
+db_path, channel_id, bot_id = sys.argv[1:]
+with sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True) as conn:
+    conn.create_function('ignores_conversation', 1, ignores_conversation, deterministic=True)
+    cursor = conn.execute('SELECT last_message_id FROM channel_last_seen WHERE channel_id=?', (channel_id,)).fetchone()
+    count = conn.execute('''
+        SELECT COUNT(*) FROM message_history
+        WHERE channel_id=? AND message_id < 9000000000000000000
+          AND message_id > ? AND author_id != ? AND NOT ignores_conversation(content)
+    ''', (channel_id, cursor[0], bot_id)).fetchone()[0] if cursor else 0
+    print(count)
+PY
+)
 
 if ! [[ "$COUNT" =~ ^[0-9]+$ ]]; then
   exit 0

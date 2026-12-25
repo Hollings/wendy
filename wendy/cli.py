@@ -10,12 +10,9 @@ import asyncio
 import json
 import logging
 import os
-import re
 import shutil
-import sys
 import time
 from pathlib import Path
-from typing import Any
 
 from . import cache_proxy, sessions, task_auth
 from .config import (
@@ -23,109 +20,35 @@ from .config import (
     CLAUDE_CLI_MAX_RUNTIME,
     CLI_SUBPROCESS_UID,
     DEV_MODE,
-    MAX_STREAM_LOG_LINES,
     PROXY_PORT,
     SENSITIVE_ENV_VARS,
     resolve_model,
 )
 from .conversation_clients import Client, clients
-from .memory_reminders import reminder
+from .installation import CONNECTORS
+from .model_stream import (
+    ClaudeCliError,
+    _stream_cli_output,
+    is_transient_api_failure,
+    rejected_quota_reset,
+    save_debug_log,
+    trim_stream_log,
+    usage_limited,
+)
 from .paths import (
-    STREAM_LOG_FILE,
     WENDY_BASE,
     beads_dir,
     channel_dir,
     current_session_file,
     ensure_channel_dirs,
     ensure_shared_dirs,
+    folder_for_config,
     journal_dir,
     session_dir,
 )
+from .prompt import turn_prompt
 
 _LOG = logging.getLogger(__name__)
-
-TOOL_INSTRUCTIONS_TEMPLATE = """
----
-CONVERSATION TOOLS (channel {channel_id})
-Your workspace is /data/wendy/channels/{channel_name}/; files persist across turns.
-
-msg 'text'                         # send to this conversation
-msg -f /absolute/path 'caption'     # upload a deliverable
-msg -r MESSAGE_ID 'text'            # reply to a specific earlier message
-react MESSAGE_ID fire              # plain emoji name, no colons; use sparingly
-msgs                               # read new messages when you choose to
-msgs -n 20                         # retrieve recent context when needed
-msgs --all                         # request history regardless of read watermark
-msgs --raw                         # JSON with IDs and attachment paths
-wake 15m 'check the build'          # schedule a self-wake; no polling needed
-
-Use single quotes for shell message text so $ signs survive. For text containing
-single quotes or multiple lines, use a heredoc with a quoted delimiter:
-msg <<'EOF'
-your message here
-EOF
-Read attachment paths with an appropriate file tool before describing their contents.
-When you choose to catch up, continue msgs if it reports more unread messages.
-If the inbox is empty, finish instead of polling. msgs is the only way to check
-for new or unread messages: never poll the database, logs, or session files to
-see whether something new arrived. Querying the database for older history is
-fine (searching past messages, who said what when, counts and stats).
-
-wenv status                        # inspect this conversation's preferences
-wenv messages manual               # default: content only through explicit msgs
-wenv messages auto                 # opt into delivery at turn/tool boundaries
-wenv client warm                   # default: keep the idle client for reuse
-wenv client cold                   # release after this turn; saved history remains
-Preferences persist per conversation; threads are independent. In manual mode,
-notices contain no message contents and you may ignore them and finish. Sending
-never reads messages. If unread messages block a send, choose msgs to read them
-or msg --force 'text' to send without reading. Auto delivery stops when switched
-back to manual; already-delivered observations remain in your context.
-
-Wake accepts durations or absolute UTC times; convert local times using the user's
-timezone (ask if unknown). One wake per conversation, replaced by a new schedule;
-minimum 10 seconds, maximum 24 hours.
-
-Helpers authenticate automatically. Never print or save WENDY_API_TOKEN.
-Detailed command examples: /app/config/docs/conversation_tools.md
-Environment behavior: /app/config/docs/environment.md
----
-"""
-
-
-class ClaudeCliError(Exception):
-    """Base exception for Claude CLI errors.
-
-    ``overloaded`` marks a transient server-side API failure (529 overloaded
-    or any other 5xx). The client uses it to decide whether the turn is
-    worth retrying -- first with the in-turn model fallback ladder, then via
-    the outage recovery timer once that ladder gives up.
-    """
-
-    def __init__(self, message: str, *, overloaded: bool = False) -> None:
-        super().__init__(message)
-        self.overloaded = overloaded
-
-
-_TRANSIENT_API_FAILURE_RE = re.compile(
-    r"overloaded"
-    r"|api error:? *5\d\d"
-    r"|internal server error"
-    r"|service unavailable"
-    r"|bad gateway"
-    r"|gateway time-?out",
-    re.IGNORECASE,
-)
-
-
-def is_transient_api_failure(detail: str | None) -> bool:
-    """True if a CLI failure message describes a retryable server-side API error.
-
-    Live example: a turn died on ``API Error: 500 Internal server error``
-    minutes before the 529s started; it was treated as a hard failure and the
-    channel went silent until the next human message.
-    """
-    return bool(detail) and bool(_TRANSIENT_API_FAILURE_RE.search(detail))
 
 
 def find_cli_path() -> str:
@@ -154,7 +77,7 @@ def get_permissions_for_channel(channel_config: dict) -> tuple[str, str]:
     channel directory and the shared fragments directory.  In dev mode the
     write restrictions are relaxed.
     """
-    channel_name = channel_config.get("_folder", channel_config.get("name", "default"))
+    channel_name = folder_for_config(channel_config)
 
     allowed = (
         f"Read,WebSearch,WebFetch,Bash,"
@@ -163,10 +86,6 @@ def get_permissions_for_channel(channel_config: dict) -> tuple[str, str]:
         f"Write(//data/wendy/tmp/**),Write(//tmp/**)"
     )
     disallowed = "Edit(//app/**),Write(//app/**),Skill,TodoWrite,TodoRead"
-
-    from .memory_export import enabled as memory_enabled
-    if memory_enabled():
-        allowed += ',mcp__memory__research_memory,mcp__memory__open_memory_evidence'
 
     if DEV_MODE:
         allowed += ",Edit(//data/wendy/dev-repo/**),Write(//data/wendy/dev-repo/**)"
@@ -209,16 +128,6 @@ def build_cli_command(
     if effort_args:
         cmd.extend(effort_args)
 
-    from .memory_export import enabled as memory_enabled
-    if memory_enabled():
-        cmd.extend(['--mcp-config', json.dumps({'mcpServers': {'memory': {
-            # The controller runs in a writable workspace containing helpers
-            # such as secrets.py. Keep that directory off Python's import path
-            # so those files cannot shadow the MCP server's dependencies.
-            'command': sys.executable, 'args': ['-P', '-m', 'wendy.memory_mcp'],
-            'env': {'PYTHONPATH': str(Path(__file__).resolve().parents[1])},
-        }}})])
-
     if fork_mode:
         cmd.extend(["--resume", session_id, "--fork-session"])
     elif is_new_session:
@@ -238,36 +147,13 @@ def build_cli_command(
     return cmd
 
 
-def build_nudge_prompt(
-    is_thread: bool = False,
-    thread_name: str | None = None,
-    journal_note: str = "",
-    beads_note: str = "",
-    roster_note: str = "",
-    was_compacted: bool = False,
-) -> str:
-    """Build the nudge prompt sent to Claude CLI via stdin."""
-    if is_thread:
-        base = (
-            f'<you are in a Discord thread: "{thread_name}". '
-            f"Your conversation history from the parent channel has been preserved. "
-            f"Use msgs if you choose to read pending messages in manual mode. Do not assume their contents.>"
-        )
-    else:
-        base = (
-            "<new messages - check your inbox when ready. In manual mode, use `msgs` "
-            "to read them; you may choose to leave them unread. Do not assume their contents. "
-            "If `msgs` reports no new messages, do NOT run it again to poll or wait "
-            "for a reply -- end your turn silently. You are woken automatically "
-            "the moment a new message arrives.>"
-        )
-    compacted_note = (
-        "<your session was auto-compacted since your last turn. "
-        "If you choose to restore recent message context, use `msgs -n 20`. "
-        "Otherwise you may leave messages unread. Use plain `msgs` for new messages.>"
-    ) if was_compacted else ""
-    extras = "\n".join(x for x in [roster_note, journal_note, beads_note, compacted_note] if x)
-    return base + ("\n" + extras if extras else "")
+def timed_prompt(prompt: str, token: str, max_runtime: int) -> str:
+    """Refresh timing on every submission, including reused controller processes."""
+    scope = task_auth.lookup(token)
+    if scope is not None:
+        scope["turn_clock"] = (time.monotonic(), max_runtime)
+    deadline = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(time.time() + max_runtime))
+    return f"[Turn deadline: {deadline}]\n{prompt}"
 
 
 def setup_channel_folder(channel_name: str, beads_enabled: bool = False) -> None:
@@ -316,58 +202,6 @@ def setup_wendy_scripts() -> None:
 
     secrets_dir = WENDY_BASE / "secrets"
     secrets_dir.mkdir(exist_ok=True, mode=0o700)
-
-
-def append_to_stream_log(event: dict, channel_id: int | None) -> None:
-    """Append a single event to the rolling stream log file."""
-    try:
-        STREAM_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        enriched = {
-            "ts": int(time.time() * 1000),
-            "channel_id": str(channel_id) if channel_id else None,
-            "event": event,
-        }
-        with open(STREAM_LOG_FILE, "a") as f:
-            f.write(json.dumps(enriched) + "\n")
-    except Exception as e:
-        _LOG.error("Failed to append to stream log: %s", e)
-
-
-def trim_stream_log() -> None:
-    """Trim stream log to MAX_STREAM_LOG_LINES."""
-    try:
-        if not STREAM_LOG_FILE.exists():
-            return
-        with open(STREAM_LOG_FILE) as f:
-            lines = f.readlines()
-        if len(lines) > MAX_STREAM_LOG_LINES:
-            with open(STREAM_LOG_FILE, "w") as f:
-                f.writelines(lines[-MAX_STREAM_LOG_LINES:])
-    except Exception as e:
-        _LOG.error("Failed to trim stream log: %s", e)
-
-
-def save_debug_log(events: list[dict], channel_id: int | None) -> None:
-    """Save CLI events to debug log file (keeps last 20)."""
-    try:
-        debug_dir = Path("/data/wendy/debug_logs")
-        debug_dir.mkdir(parents=True, exist_ok=True)
-
-        timestamp = int(time.time() * 1000)
-        channel_str = str(channel_id) if channel_id else "unknown"
-        log_path = debug_dir / f"{channel_str}_{timestamp}.json"
-
-        log_path.write_text(json.dumps({
-            "timestamp": timestamp,
-            "channel_id": channel_id,
-            "events": events,
-        }, indent=2))
-
-        logs = sorted(debug_dir.glob("*.json"), key=lambda p: p.stat().st_mtime)
-        for old_log in logs[:-20]:
-            old_log.unlink()
-    except Exception as e:
-        _LOG.error("Failed to save debug log: %s", e)
 
 
 def get_recent_cli_error() -> str | None:
@@ -521,7 +355,10 @@ def _build_cli_env(
     ``beads_folder`` overrides which channel's .beads BEADS_DIR points at
     (threads use their parent channel's queue).
     """
-    cli_env = {k: v for k, v in os.environ.items() if k not in SENSITIVE_ENV_VARS}
+    hidden = SENSITIVE_ENV_VARS.union({"WENDY_INSTALLATION_FILE"})
+    for spec in CONNECTORS.values():
+        hidden.update(spec.environment, (spec.store,))
+    cli_env = {k: v for k, v in os.environ.items() if k not in hidden}
     if beads_enabled:
         cli_env["BEADS_DIR"] = str(beads_dir(beads_folder or channel_name))
     # Channel context for helper scripts (msg, react)
@@ -551,210 +388,6 @@ def _is_session_resume_error(cmd: list[str], error_text: str) -> bool:
     return "session" in lower or "no conversation found" in lower
 
 
-def _jsonl_line_is_overloaded(line: str) -> bool:
-    """Return True if a session-JSONL line is an actual API overloaded error.
-
-    Substring matching alone is not enough: conversation content can contain
-    the literal string ``overloaded_error`` (a pasted error log, Wendy reading
-    her own source), which used to kill healthy sessions. Only trust entries
-    the CLI marks as API errors, or non-conversation record types.
-    """
-    if "overloaded_error" not in line:
-        return False
-    try:
-        entry = json.loads(line)
-    except json.JSONDecodeError:
-        return False
-    if entry.get("isApiErrorMessage"):
-        return True
-    return entry.get("type") not in ("user", "assistant", "summary")
-
-
-def _stream_event_is_overloaded(event: dict) -> bool:
-    """Return True if a stream-json event is an actual overloaded API error
-    (not conversation content quoting the string)."""
-    if event.get("isApiErrorMessage"):
-        return True
-    etype = event.get("type")
-    if etype == "result":
-        return bool(event.get("is_error"))
-    return etype not in ("user", "assistant")
-
-
-async def _watch_session_for_overloaded(
-    session_jsonl: Path,
-    proc: asyncio.subprocess.Process,
-    poll_interval: float = 3.0,
-) -> bool:
-    """Poll the session JSONL for overloaded_error entries.
-
-    The CLI swallows 529 overloaded errors internally and retries for
-    ~4 minutes without emitting anything on stdout.  This watcher reads
-    the tail of the session file every *poll_interval* seconds.  When it
-    spots an overloaded API error entry, it kills the subprocess so the
-    caller can retry with a different model.
-
-    Returns True only when an overloaded error was detected (and the
-    process killed); False when the loop exits because the CLI ended on
-    its own.  The caller must use this return value, not task-completion
-    state, to decide whether an overload happened.
-    """
-    # Record the file size at start so we only scan new bytes.
-    try:
-        initial_size = session_jsonl.stat().st_size
-    except OSError:
-        initial_size = 0
-
-    partial = ""
-    while proc.returncode is None:
-        await asyncio.sleep(poll_interval)
-        try:
-            current_size = session_jsonl.stat().st_size
-        except OSError:
-            continue
-        if current_size <= initial_size:
-            continue
-        # Read only the new tail.
-        try:
-            with open(session_jsonl, encoding="utf-8", errors="replace") as f:
-                f.seek(initial_size)
-                new_data = f.read()
-        except OSError:
-            continue
-        initial_size = current_size
-        # Parse complete lines only; carry any trailing partial line over to
-        # the next poll so a mid-write read can't corrupt the JSON parse.
-        lines = (partial + new_data).split("\n")
-        partial = lines.pop()
-        if any(_jsonl_line_is_overloaded(line) for line in lines):
-            _LOG.warning("Session JSONL contains overloaded API error, killing CLI")
-            _kill_process(proc)
-            return True
-    return False
-
-
-async def _stream_cli_output(
-    proc: asyncio.subprocess.Process,
-    channel_id: int,
-    idle_timeout: int,
-    max_runtime: int,
-    session_jsonl: Path | None = None,
-    controller_token: str | None = None,
-    stop_on_result: bool = False,
-) -> tuple[list[dict], dict[str, Any]]:
-    """Read stream-json events from the CLI subprocess stdout.
-
-    Uses an **idle timeout** rather than a wall-clock cap: the timer resets
-    every time a line of output arrives.  A separate *max_runtime* acts as
-    an absolute safety net for runaway sessions.
-
-    If *session_jsonl* is provided, a background watcher polls the file
-    for ``overloaded_error`` entries and kills the process immediately
-    so we don't wait for the CLI's ~4 min internal retry loop.
-
-    Returns:
-        (events, usage) where *usage* comes from the ``result`` event.
-    """
-    # Start the overloaded watcher if we have a session file path.
-    watcher_task: asyncio.Task | None = None
-    if session_jsonl is not None:
-        watcher_task = asyncio.create_task(
-            _watch_session_for_overloaded(session_jsonl, proc)
-        )
-
-    events: list[dict] = []
-    usage: dict[str, Any] = {}
-    start = time.monotonic()
-    overloaded_detected = False
-
-    try:
-        while True:
-            elapsed = time.monotonic() - start
-            remaining = max_runtime - elapsed
-            if remaining <= 0:
-                _LOG.error("CLI hit max runtime of %ds", max_runtime)
-                raise TimeoutError(f"hit max runtime ({max_runtime}s)")
-
-            try:
-                raw = await asyncio.wait_for(
-                    proc.stdout.readline(),
-                    timeout=min(idle_timeout, remaining),
-                )
-            except TimeoutError:
-                elapsed = time.monotonic() - start
-                if elapsed >= max_runtime - 1:
-                    msg = f"hit max runtime ({max_runtime}s)"
-                else:
-                    msg = f"idle for {idle_timeout}s (total runtime {elapsed:.0f}s)"
-                _LOG.error("CLI %s", msg)
-                raise TimeoutError(msg) from None
-
-            if not raw:  # EOF -- process closed stdout
-                break
-
-            decoded = raw.decode("utf-8").strip()
-            if not decoded:
-                continue
-            try:
-                event = json.loads(decoded)
-                events.append(event)
-                if len(events) == 1:
-                    _LOG.info('CLI first event: channel=%d elapsed_ms=%.1f', channel_id,
-                              (time.monotonic() - start) * 1000)
-                if event.get('type') == 'system' and event.get('subtype') == 'init' and event.get('model'):
-                    # --model may be a bare alias (e.g. "opus"); record what it resolved to.
-                    _LOG.info('CLI init: channel=%d model=%s', channel_id, event['model'])
-                if event.get('type') == 'system' and event.get('session_id') and controller_token:
-                    scope = task_auth.lookup(controller_token)
-                    if scope:
-                        scope['session_id'] = event['session_id']
-                append_to_stream_log(event, channel_id)
-                if event.get("type") == "result":
-                    usage = event.get("usage", {})
-                    if stop_on_result:
-                        break
-                # Also check stdout in case the CLI does emit it here.
-                if "overloaded_error" in decoded and _stream_event_is_overloaded(event):
-                    _LOG.warning("Detected overloaded_error in stream output")
-                    overloaded_detected = True
-                    _kill_process(proc)
-                    break
-            except json.JSONDecodeError:
-                continue
-    finally:
-        if watcher_task is not None:
-            watcher_task.cancel()
-            # The watcher's return value is the ONLY reliable overload signal:
-            # it also finishes uncancelled (returning False) when the CLI
-            # exits on its own and the watcher's poll notices before we tear
-            # it down -- inferring from done()/cancelled() state misreported
-            # those successful turns as overloaded.
-            try:
-                if await watcher_task:
-                    overloaded_detected = True
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                # A watcher crash must not fail an otherwise-good turn.
-                _LOG.warning("Overloaded watcher crashed", exc_info=True)
-
-    if overloaded_detected:
-        raise ClaudeCliError("API returned overloaded_error", overloaded=True)
-
-    return events, usage
-
-
-def _kill_process(proc: asyncio.subprocess.Process | None) -> None:
-    """Kill *proc* if it is still running, swallowing errors."""
-    if proc is None:
-        return
-    if proc.returncode is None:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-
-
 async def run_cli(
     channel_id: int,
     channel_config: dict,
@@ -776,7 +409,7 @@ async def run_cli(
     On a session-resume failure the call retries once with a fresh session.
     """
     cli_path = find_cli_path()
-    channel_name = channel_config.get("_folder", channel_config.get("name", "default"))
+    channel_name = folder_for_config(channel_config)
     beads_enabled = channel_config.get("beads_enabled", False)
 
     is_thread = channel_config.get("_is_thread", False)
@@ -807,40 +440,24 @@ async def run_cli(
         effort_args=effort_args, max_turns=max_turns,
     )
 
-    from .prompt import (
-        get_beads_warning_for_nudge,
-        get_context_roster_for_nudge,
-        get_journal_listing_for_nudge,
-    )
-    journal_note = get_journal_listing_for_nudge(channel_name)
-    roster_note = get_context_roster_for_nudge(channel_id)
-    # bd is an external subprocess -- keep it off the event loop.
-    beads_note = await asyncio.to_thread(get_beads_warning_for_nudge, beads_folder) if beads_enabled else ""
-
-    # The compaction flag is written by pre_compact.sh into the CLI's cwd
-    # (the parent folder for threads) and is session-scoped -- a bare
-    # .compacted couldn't tell a thread's compaction from its parent's.
-    flag_dir = channel_dir(session_cwd_folder)
-    compacted_flag = flag_dir / f".compacted_{session_id}"
-    legacy_flag = flag_dir / ".compacted"
-    was_compacted = compacted_flag.exists() or legacy_flag.exists()
-    if was_compacted:
-        compacted_flag.unlink(missing_ok=True)
-        legacy_flag.unlink(missing_ok=True)
-
-    memory_note = await asyncio.to_thread(reminder, channel_id, journal_dir(channel_name)) if nudge_override is None else ''
-    journal_note = '\n'.join(note for note in (journal_note, memory_note) if note)
-    nudge_prompt = nudge_override or build_nudge_prompt(
-        is_thread=is_thread, thread_name=thread_name,
-        journal_note=journal_note, beads_note=beads_note,
-        roster_note=roster_note, was_compacted=was_compacted,
-    )
+    nudge_prompt = nudge_override
+    if nudge_prompt is None:
+        nudge_prompt = await turn_prompt(channel_id, channel_name, session_cwd_folder, session_id,
+                                         is_thread=is_thread, thread_name=thread_name, beads_enabled=beads_enabled)
 
     # Ensure filesystem prerequisites.
     WENDY_BASE.mkdir(parents=True, exist_ok=True)
-    setup_wendy_scripts()
-    # Threads never get their own .beads dir -- they use the parent's queue.
-    setup_channel_folder(channel_name, beads_enabled=beads_enabled and not is_thread)
+    if channel_config.get("_isolated"):
+        # Only the tools packaged in the isolated image are on PATH. Do not
+        # seed it from the original installation's settings, hooks or scripts.
+        workspace = channel_dir(channel_name)
+        workspace.mkdir(parents=True, exist_ok=True)
+        if CLI_SUBPROCESS_UID:
+            os.chown(workspace, CLI_SUBPROCESS_UID, CLI_SUBPROCESS_UID, follow_symlinks=False)
+    else:
+        setup_wendy_scripts()
+        # Threads never get their own .beads dir -- they use the parent's queue.
+        setup_channel_folder(channel_name, beads_enabled=beads_enabled and not is_thread)
 
     session_action = "starting new" if is_new_session else "resuming"
     _LOG.info("CLI: %s session %s for channel %d (model=%s)", session_action, session_id[:8], channel_id, effective_model)
@@ -855,7 +472,10 @@ async def run_cli(
     proc = None
     client = None
     healthy = False
-    use_persistent = not enrichment and os.getenv('WENDY_PERSISTENT_CLIENTS', '1') != '0'
+    # Claude may emit a result for a background notification before handling
+    # the submitted user turn. Reuse is opt-in until results can be correlated
+    # with inputs; otherwise we revoke messaging while tools are still running.
+    use_persistent = not enrichment and os.getenv('WENDY_PERSISTENT_CLIENTS', '0') != '0'
     idle_timeout = CLAUDE_CLI_IDLE_TIMEOUT
     max_runtime = timeout_override if timeout_override is not None else CLAUDE_CLI_MAX_RUNTIME
     api_token = ''
@@ -865,6 +485,8 @@ async def run_cli(
         await clients.close_channel(channel_id)
     try:
         user_kwargs = {"user": CLI_SUBPROCESS_UID} if CLI_SUBPROCESS_UID else {}
+        if CLI_SUBPROCESS_UID and channel_config.get("_isolated"):
+            user_kwargs.update(group=CLI_SUBPROCESS_UID, extra_groups=())
         env = _build_cli_env(channel_name, channel_id, beads_enabled, enrichment=enrichment, beads_folder=beads_folder)
         # Conversation turns go through the local cache proxy so idle pings can
         # keep their prompt cache warm ({} = proxy off or down: call the API directly).
@@ -901,6 +523,7 @@ async def run_cli(
             cmd.extend(['--input-format', 'stream-json'])
             client, reused = await clients.acquire(channel_id, session_id, signature, launch)
             proc, api_token = client.process, client.token
+            nudge_prompt = timed_prompt(nudge_prompt, api_token, max_runtime)
             envelope = {'type': 'user', 'message': {'role': 'user', 'content': nudge_prompt},
                         'session_id': client.session_id, 'parent_tool_use_id': None}
             proc.stdin.write((json.dumps(envelope) + '\n').encode())
@@ -909,6 +532,8 @@ async def run_cli(
         else:
             ephemeral = await launch()
             proc, api_token = ephemeral.process, ephemeral.token
+            if not enrichment:
+                nudge_prompt = timed_prompt(nudge_prompt, api_token, max_runtime)
             proc.stdin.write(nudge_prompt.encode('utf-8'))
             await proc.stdin.drain()
             proc.stdin.close()
@@ -922,39 +547,26 @@ async def run_cli(
             stop_on_result=use_persistent,
         )
 
-        if use_persistent:
-            result = next((event for event in reversed(events) if event.get('type') == 'result'), None)
-            if result is None:
-                raise ClaudeCliError('CLI closed before completing the turn; saved session retained')
-            if result.get('is_error') or result.get('subtype', 'success') != 'success':
-                detail = str(result.get('result') or result.get('errors') or result.get('subtype'))
-                raise ClaudeCliError(f'CLI turn failed: {detail}', overloaded=is_transient_api_failure(detail))
-        else:
+        if not use_persistent:
             await proc.wait()
 
+        result = next((event for event in reversed(events) if event.get('type') == 'result'), None)
+        if use_persistent and result is None:
+            raise ClaudeCliError('CLI closed before completing the turn; saved session retained')
         if proc.returncode == 0 and not events:
             _LOG.warning("CLI exited 0 but produced no events")
 
-        # Check for overloaded error in result events (CLI exits 0 but
-        # the result contains the API error).
-        if proc.returncode == 0:
-            for ev in events:
-                if (
-                    ev.get("type") == "result"
-                    and ev.get("is_error")
-                    and "overloaded_error" in str(ev.get("result", ""))
-                ):
-                    _LOG.warning("CLI returned overloaded_error result for channel %d", channel_id)
-                    raise ClaudeCliError(
-                        "CLI succeeded but API returned overloaded_error",
-                        overloaded=True,
-                    )
-
-        # Handle CLI failure.
-        if not use_persistent and proc.returncode != 0:
-            error_detail = get_recent_cli_error() or "unknown error"
-            _LOG.error("CLI failed (code %d): %s", proc.returncode, error_detail)
-            if _is_session_resume_error(cmd, error_detail) and not force_new_session:
+        # Claude can report an API failure with subtype='success' and either
+        # exit code. Prefer this turn's structured error over shared debug logs.
+        result_failed = result and (result.get('is_error') or result.get('subtype', 'success') != 'success')
+        if result_failed or (not use_persistent and proc.returncode != 0):
+            result = result if result_failed else {}
+            detail = str(result.get('result') or result.get('errors') or get_recent_cli_error()
+                         or result.get('subtype') or 'unknown error')
+            error = ClaudeCliError(f'CLI turn failed: {detail}', overloaded=is_transient_api_failure(detail),
+                                   quota_reset_at=rejected_quota_reset(events, result))
+            if (not use_persistent and not force_new_session and not result.get('api_error_status')
+                    and not usage_limited(error) and _is_session_resume_error(cmd, detail)):
                 _LOG.warning("Session resume failed, retrying with fresh session for channel %d", channel_id)
                 return await run_cli(
                     channel_id, channel_config, system_prompt,
@@ -965,11 +577,7 @@ async def run_cli(
                     max_turns=max_turns,
                     enrichment=enrichment,
                 )
-            is_overloaded = "overloaded" in error_detail.lower()
-            raise ClaudeCliError(
-                f"CLI failed (code {proc.returncode}): {error_detail}",
-                overloaded=is_overloaded,
-            )
+            raise error
 
         save_debug_log(events, channel_id)
         trim_stream_log()
@@ -998,8 +606,13 @@ async def run_cli(
         if client:
             from .environment import preferences
             from .state import state
-            await clients.release(channel_id, client, healthy=healthy,
-                                  keep_warm=preferences(state, channel_id)['client'] == 'warm')
+            keep_warm = False
+            try:
+                keep_warm = preferences(state, channel_id)['client'] == 'warm'
+            except Exception:
+                _LOG.exception('Cannot read client preference; discarding client for %s', channel_id)
+            finally:
+                await clients.release(channel_id, client, healthy=healthy, keep_warm=keep_warm)
         else:
             task_auth.revoke(api_token)
             if proc:

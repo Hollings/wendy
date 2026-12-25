@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libcairo2 libpangocairo-1.0-0 fonts-dejavu-core \
     curl wget git tmux jq vim-tiny less ffmpeg \
     unzip zip tar gzip p7zip-full \
-    iputils-ping openssh-client rsync \
+    iputils-ping openssh-client netcat-openbsd rsync \
     sqlite3 imagemagick \
     build-essential \
     libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
@@ -32,13 +32,11 @@ RUN install -m 0755 -d /etc/apt/keyrings && \
     rm -rf /var/lib/apt/lists/*
 
 # Node.js, Claude Code CLI, Beads
-# Claude CLI is pinned: the API gates new models on a minimum CLI version
-# (Opus 5.5 needs >= 2.1.280) and an unpinned install silently stays on
-# whatever this layer was last built with. Bump the pin to pick up a newer CLI;
-# the change also busts the layer cache so the rebuild actually installs it.
+# Update this pin with MODEL_MAP. For Opus 5.6, 2.1.280 reported a 200k
+# context window and 2.1.354 reported the full 1M through Wendy's login.
 RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y nodejs \
-    && npm install -g @anthropic-ai/claude-code@2.1.280 @beads/bd@0.63.3 playwright \
+    && npm install -g @anthropic-ai/claude-code@2.1.354 @beads/bd@0.63.3 playwright \
     && bd --version \
     && rm -rf /var/lib/apt/lists/*
 
@@ -61,6 +59,7 @@ RUN mkdir -p /usr/local/libexec \
 
 # Copy application code
 COPY . .
+COPY deploy/remote/ssh_config /etc/ssh/ssh_config.d/01-wendy-remote.conf
 
 # Entrypoint
 RUN chmod +x /app/deploy/entrypoint.sh

@@ -1,56 +1,18 @@
-"""Tests for discord_client turn rollback semantics."""
+"""Shared runtime scheduling and recovery tests, using a deterministic clock."""
 from __future__ import annotations
 
 import types
+from functools import partial
 
-from wendy import discord_client
+import pytest
+
+from wendy import runtime
 from wendy.cli import is_transient_api_failure
-from wendy.discord_client import _CURSOR_UNSNAPSHOTTED, WendyBot
+from wendy.conversation import launch_turn
+from wendy.profiles import Profile
 from wendy.recovery import OutageRecovery
-
-
-class _RecordingSM:
-    def __init__(self):
-        self.calls = []
-
-    def update_last_seen(self, channel_id, message_id):
-        self.calls.append(("update", channel_id, message_id))
-
-    def reset_last_seen(self, channel_id):
-        self.calls.append(("reset", channel_id))
-
-    def rollback_delivered_synthetics(self, channel_id):
-        self.calls.append(("synthetics", channel_id))
-
-
-def _rollback(monkeypatch, saved_last_seen):
-    sm = _RecordingSM()
-    monkeypatch.setattr(discord_client, "state_manager", sm)
-    WendyBot._rollback_turn(None, 123, saved_last_seen)
-    return sm.calls
-
-
-def test_rollback_restores_snapshotted_cursor(monkeypatch):
-    calls = _rollback(monkeypatch, saved_last_seen=456)
-    assert ("update", 123, 456) in calls
-    assert ("synthetics", 123) in calls
-
-
-def test_rollback_clears_cursor_when_turn_started_without_one(monkeypatch):
-    calls = _rollback(monkeypatch, saved_last_seen=None)
-    assert ("reset", 123) in calls
-    assert ("synthetics", 123) in calls
-
-
-def test_rollback_before_snapshot_leaves_cursor_alone(monkeypatch):
-    """A failure before the pre-CLI snapshot (e.g. during prompt build) must
-    not touch the watermark: deleting it makes every unread message invisible
-    to the catchup/interrupt checks. This happened live -- a prompt-build
-    crash deleted a channel's watermark and orphaned its unread messages."""
-    calls = _rollback(monkeypatch, saved_last_seen=_CURSOR_UNSNAPSHOTTED)
-    assert not any(c[0] in ("update", "reset") for c in calls)
-    assert ("synthetics", 123) in calls
-
+from wendy.runtime import Runtime
+from wendy.turns import GenerationJob
 
 # ---------------------------------------------------------------------------
 # Generation start / WENDY interrupt orchestration
@@ -83,99 +45,83 @@ class _FakeLoop:
         return timer
 
 
-def _fake_bot(pending=True):
-    bot = types.SimpleNamespace(
-        _paused=False, loop=_FakeLoop(), _active_generations={}, channel_configs={}, synthetics=[],
-        notices=[], channels={},
-    )
-    bot._recovery = OutageRecovery(lambda: bot.loop, base_delay=120, max_delay=1800)
-    # Plain callables (not coroutines) so nothing is left un-awaited.
-    bot._generate_response = lambda channel, job, model_override=None: ("gen", channel, job, model_override)
-    bot._insert_synthetic_message = lambda channel_id, author, content: bot.synthetics.append(
-        (channel_id, author, content))
-    bot._has_pending_messages = lambda channel_id: pending
-    bot._job_is_running = WendyBot._job_is_running
-    bot._start_generation = lambda channel, cfg: WendyBot._start_generation(bot, channel, cfg)
-    bot._schedule_recovery = lambda channel: WendyBot._schedule_recovery(bot, channel)
-    bot._fire_recovery = lambda channel_id: WendyBot._fire_recovery(bot, channel_id)
-    # Returns a marker that lands in loop.created, standing in for the coroutine.
-    bot._send_outage_notice = lambda channel, delay: ("notice", channel.id, delay)
-    bot.get_channel = lambda channel_id: bot.channels.get(channel_id)
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    loop = _FakeLoop()
+    monkeypatch.setattr(runtime, "launch_turn", partial(launch_turn, loop=loop))
+    monkeypatch.setattr(runtime, "OutageRecovery", lambda _: OutageRecovery(lambda: loop, base_delay=120, max_delay=1800))
+    return loop
+
+
+def _fake_bot(clock, pending=True):
+    bot = Runtime(None, {42: {"model": "sonnet"}}, lambda cid: object(), Profile(lambda *_: "test"))
+    bot.synthetics = []
+    bot._respond = lambda cid, job: ("gen", cid, job)
+    bot.synthetic = lambda *args: bot.synthetics.append(args)
+    bot.pending = lambda cid: pending
+    bot.on_outage = lambda cid, delay: clock.created.append(("notice", cid, delay))
     return bot
 
 
-def test_start_generation_leaves_model_override_to_run_cli():
+def test_start_generation_leaves_model_override_to_run_cli(clock):
     """The channel's configured model must not travel as ``model_override``.
 
     ``resolve_model`` only honours WENDY_MODEL_OVERRIDE when model_override is
     None, so passing the channel model here exempted every channel with an
     explicit model: with the override set to opus, coding (model=sonnet) kept
     running Sonnet while chat (no model) switched. This happened live."""
-    bot = _fake_bot()
-    channel = types.SimpleNamespace(id=42)
-    WendyBot._start_generation(bot, channel, {"model": "sonnet"})
-    job = bot._active_generations[42]
+    bot = _fake_bot(clock)
+    bot.trigger(42)
+    job = bot.active_jobs[42]
     assert job.task is not None
-    assert bot.loop.created == [("gen", channel, job, None)]
+    assert clock.created == [("gen", 42, job)]
 
 
-def test_start_generation_skips_when_paused():
-    bot = _fake_bot()
-    bot._paused = True
-    WendyBot._start_generation(bot, types.SimpleNamespace(id=42), {"model": "sonnet"})
-    assert bot.loop.created == [] and bot._active_generations == {}
+def test_start_generation_skips_when_paused(clock):
+    bot = _fake_bot(clock)
+    bot.paused = True
+    bot.trigger(42)
+    assert clock.created == [] and bot.active_jobs == {}
 
 
-def test_interrupt_swaps_job_before_cancel_and_restarts_without_override():
+def test_interrupt_swaps_job_before_cancel_and_restarts_without_override(clock):
     """WENDY: the active-job entry is replaced *before* cancel() so the old
     task's finally sees a foreign job and won't restart itself; a synthetic
     system message is queued; the fresh turn carries no model override."""
-    bot = _fake_bot()
+    bot = _fake_bot(clock)
     seen_at_cancel = []
-    old_job = discord_client.GenerationJob()
+    old_job = GenerationJob()
     old_job.task = types.SimpleNamespace(
         done=lambda: False,
-        cancel=lambda: seen_at_cancel.append(bot._active_generations[42]),
+        cancel=lambda: seen_at_cancel.append(bot.active_jobs[42]),
     )
-    bot._active_generations[42] = old_job
-    message = types.SimpleNamespace(
-        channel=types.SimpleNamespace(id=42),
-        author=types.SimpleNamespace(display_name="delta"),
-    )
+    bot.active_jobs[42] = old_job
+    bot.interrupt(42, "delta")
 
-    WendyBot._interrupt_channel(bot, message, old_job)
-
-    new_job = bot._active_generations[42]
+    new_job = bot.active_jobs[42]
     assert new_job is not old_job
     assert seen_at_cancel == [new_job]
     assert bot.synthetics == [
         (42, "System", "[delta interrupted you. Whatever you were doing may not be finished.]"),
     ]
-    assert bot.loop.created == [("gen", message.channel, new_job, None)]
+    assert clock.created == [("gen", 42, new_job)]
     assert new_job.task is not None
 
 
-def test_finalize_ignores_a_job_that_was_interrupted():
+def test_finalize_ignores_a_job_that_was_interrupted(clock):
     """The cancelled task's finally must not touch the replacement job."""
-    bot = _fake_bot()
-    channel = types.SimpleNamespace(id=42)
-    old_job, new_job = discord_client.GenerationJob(), discord_client.GenerationJob()
+    bot = _fake_bot(clock)
+    old_job, new_job = GenerationJob(), GenerationJob()
     old_job.new_message_pending = True  # would normally trigger a restart
-    bot._active_generations[42] = new_job
-    WendyBot._finalize_generation(bot, channel, old_job)
-    assert bot._active_generations[42] is new_job
-    assert bot.loop.created == []
+    bot.active_jobs[42] = new_job
+    bot._finish(42, old_job)
+    assert bot.active_jobs[42] is new_job
+    assert clock.created == []
 
 
 # ---------------------------------------------------------------------------
 # Outage recovery: retry the queue after the Claude API errors out
 # ---------------------------------------------------------------------------
-
-def _channel(bot, channel_id=42):
-    channel = types.SimpleNamespace(id=channel_id)
-    bot.channels[channel_id] = channel
-    return channel
-
 
 def test_transient_api_failure_classification():
     """500s and other 5xx must retry like 529s. Live: a turn died on a 500
@@ -191,108 +137,100 @@ def test_transient_api_failure_classification():
     assert not is_transient_api_failure(None)
 
 
-def test_finalize_schedules_recovery_when_ladder_gave_up():
-    """recovery_needed arms a backoff timer, drops the active job, posts the
+def test_finalize_schedules_recovery_when_ladder_gave_up(clock):
+    """An unavailable turn arms a backoff timer, drops the active job, posts the
     outage notice once, and does NOT start an immediate turn even though
     messages arrived mid-turn (the API is down; it would fail again)."""
-    bot = _fake_bot(pending=True)
-    channel = _channel(bot)
-    job = discord_client.GenerationJob()
-    job.recovery_needed = True
+    bot = _fake_bot(clock, pending=True)
+    job = GenerationJob()
+    job.outcome = runtime.TurnOutcome.UNAVAILABLE
     job.new_message_pending = True
-    bot._active_generations[42] = job
+    bot.active_jobs[42] = job
 
-    WendyBot._finalize_generation(bot, channel, job)
+    bot._finish(42, job)
 
-    assert 42 not in bot._active_generations
-    assert bot._recovery.pending(42)
-    assert bot._recovery.attempts(42) == 1
-    assert [t.delay for t in bot.loop.timers] == [120]
-    assert bot.loop.created == [("notice", 42, 120)]
+    assert 42 not in bot.active_jobs
+    assert bot.recovery.pending(42)
+    assert bot.recovery.attempts(42) == 1
+    assert [t.delay for t in clock.timers] == [120]
+    assert clock.created == [("notice", 42, 120)]
 
 
-def test_recovery_notice_only_on_first_attempt_of_an_outage():
-    bot = _fake_bot(pending=True)
-    channel = _channel(bot)
+def test_recovery_notice_only_on_first_attempt_of_an_outage(clock):
+    bot = _fake_bot(clock, pending=True)
     for _ in range(3):
-        job = discord_client.GenerationJob()
-        job.recovery_needed = True
-        bot._active_generations[42] = job
-        WendyBot._finalize_generation(bot, channel, job)
-    notices = [c for c in bot.loop.created if c[0] == "notice"]
+        job = GenerationJob()
+        job.outcome = runtime.TurnOutcome.UNAVAILABLE
+        bot.active_jobs[42] = job
+        bot._finish(42, job)
+    notices = [c for c in clock.created if c[0] == "notice"]
     assert notices == [("notice", 42, 120)]
-    assert bot._recovery.attempts(42) == 3
-    assert [t.delay for t in bot.loop.timers] == [480]  # 120 -> 240 -> 480, one armed
+    assert bot.recovery.attempts(42) == 3
+    assert [t.delay for t in clock.timers] == [480]  # 120 -> 240 -> 480, one armed
 
 
-def test_recovery_skipped_when_queue_is_empty():
-    bot = _fake_bot(pending=False)
-    channel = _channel(bot)
-    job = discord_client.GenerationJob()
-    job.recovery_needed = True
-    bot._active_generations[42] = job
-    WendyBot._finalize_generation(bot, channel, job)
-    assert not bot._recovery.pending(42)
-    assert bot.loop.created == []
+def test_recovery_skipped_when_queue_is_empty(clock):
+    bot = _fake_bot(clock, pending=False)
+    job = GenerationJob()
+    job.outcome = runtime.TurnOutcome.UNAVAILABLE
+    bot.active_jobs[42] = job
+    bot._finish(42, job)
+    assert not bot.recovery.pending(42)
+    assert clock.created == []
 
 
-def test_recovery_fire_starts_a_fresh_turn_and_keeps_backoff():
-    bot = _fake_bot(pending=True)
-    channel = _channel(bot)
-    bot._recovery.schedule(42, bot._fire_recovery)
+def test_recovery_fire_starts_a_fresh_turn_and_keeps_backoff(clock):
+    bot = _fake_bot(clock, pending=True)
+    bot.recovery.schedule(42, bot._retry)
 
-    bot.loop.timers[0].fire()
+    clock.timers[0].fire()
 
-    job = bot._active_generations[42]
-    assert bot.loop.created == [("gen", channel, job, None)]
-    assert not bot._recovery.pending(42)
+    job = bot.active_jobs[42]
+    assert clock.created == [("gen", 42, job)]
+    assert not bot.recovery.pending(42)
     # Attempts persist until a turn succeeds, so another failure backs off further.
-    assert bot._recovery.attempts(42) == 1
-    assert bot._recovery.delay_for(42) == 240
+    assert bot.recovery.attempts(42) == 1
+    assert bot.recovery.delay_for(42) == 240
 
 
-def test_recovery_fire_stands_down_when_a_turn_is_already_running():
-    bot = _fake_bot(pending=True)
-    _channel(bot)
-    running = discord_client.GenerationJob()
+def test_recovery_fire_stands_down_when_a_turn_is_already_running(clock):
+    bot = _fake_bot(clock, pending=True)
+    running = GenerationJob()
     running.task = types.SimpleNamespace(done=lambda: False, cancel=lambda: None)
-    bot._active_generations[42] = running
-    bot._recovery.schedule(42, bot._fire_recovery)
+    bot.active_jobs[42] = running
+    bot.recovery.schedule(42, bot._retry)
 
-    bot.loop.timers[0].fire()
+    clock.timers[0].fire()
 
-    assert bot._active_generations[42] is running
-    assert bot.loop.created == []
-
-
-def test_recovery_fire_resets_when_queue_drained_or_paused():
-    bot = _fake_bot(pending=False)
-    _channel(bot)
-    bot._recovery.schedule(42, bot._fire_recovery)
-    bot.loop.timers[0].fire()
-    assert bot._recovery.attempts(42) == 0 and bot.loop.created == []
-
-    bot = _fake_bot(pending=True)
-    _channel(bot)
-    bot._paused = True
-    bot._recovery.schedule(42, bot._fire_recovery)
-    bot.loop.timers[0].fire()
-    assert bot.loop.created == []
+    assert bot.active_jobs[42] is running
+    assert clock.created == []
 
 
-def test_new_turn_cancels_pending_recovery_but_keeps_attempts():
+def test_recovery_fire_resets_when_queue_drained_or_paused(clock):
+    bot = _fake_bot(clock, pending=False)
+    bot.recovery.schedule(42, bot._retry)
+    clock.timers[0].fire()
+    assert bot.recovery.attempts(42) == 0 and clock.created == []
+
+    bot = _fake_bot(clock, pending=True)
+    bot.paused = True
+    bot.recovery.schedule(42, bot._retry)
+    clock.timers[0].fire()
+    assert clock.created == []
+
+
+def test_new_turn_cancels_pending_recovery_but_keeps_attempts(clock):
     """A human message during the backoff starts a turn that reads the queue,
     so the timer is redundant. The counter survives: if that turn fails too,
     the next retry keeps backing off instead of restarting at the base delay."""
-    bot = _fake_bot(pending=True)
-    channel = _channel(bot)
-    bot._recovery.schedule(42, bot._fire_recovery)
-    bot._recovery.schedule(42, bot._fire_recovery)
-    assert bot._recovery.pending(42)
+    bot = _fake_bot(clock, pending=True)
+    bot.recovery.schedule(42, bot._retry)
+    bot.recovery.schedule(42, bot._retry)
+    assert bot.recovery.pending(42)
 
-    WendyBot._start_generation(bot, channel, {})
+    bot.trigger(42)
 
-    assert not bot._recovery.pending(42)
-    assert bot.loop.timers == []
-    assert bot._recovery.attempts(42) == 2
-    assert 42 in bot._active_generations
+    assert not bot.recovery.pending(42)
+    assert clock.timers == []
+    assert bot.recovery.attempts(42) == 2
+    assert 42 in bot.active_jobs

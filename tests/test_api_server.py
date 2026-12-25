@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import os
 
-from wendy.api_server import (
+import pytest
+
+from wendy.api_server import _parse_channel_id
+from wendy.config import DISCORD_MAX_MESSAGE_LENGTH
+from wendy.platforms.discord import (
     _build_discord_send_kwargs,
-    _parse_channel_id,
     _validate_attachment_path,
 )
-from wendy.config import DISCORD_MAX_MESSAGE_LENGTH
 
 # =========================================================================
 # _validate_attachment_path -- containment / symlink escape guard
@@ -56,7 +58,12 @@ def test_validate_attachment_path_rejects_symlink_escape():
     link = "/tmp/_wendy_escape_link"
     if os.path.lexists(link):
         os.remove(link)
-    os.symlink("/etc/hostname", link)
+    try:
+        os.symlink("/etc/hostname", link)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows requires symlink creation privileges")
+        raise
     try:
         err = _validate_attachment_path(link)
         assert err is not None
@@ -153,6 +160,7 @@ def test_build_send_kwargs_valid_attachment(tmp_path):
         )
         assert err is None
         assert "file" in kwargs
+        kwargs["file"].close()
     finally:
         if os.path.exists(real):
             os.remove(real)
@@ -171,6 +179,8 @@ def test_build_send_kwargs_multiple_attachments():
         assert "file" not in kwargs
         assert "files" in kwargs
         assert len(kwargs["files"]) == 2
+        for file in kwargs["files"]:
+            file.close()
     finally:
         for p in (a, b):
             if os.path.exists(p):
@@ -187,6 +197,7 @@ def test_build_send_kwargs_single_item_attachments_list_uses_singular_key():
         )
         assert err is None
         assert "file" in kwargs
+        kwargs["file"].close()
         assert "files" not in kwargs
     finally:
         if os.path.exists(real):
@@ -248,7 +259,8 @@ def test_consume_delivered_messages_unblocks_retry(tmp_path, monkeypatch):
     )
     assert {m["message_id"] for m in pending} == {2001, 2002, synth_id}
 
-    api_server._consume_delivered_messages(channel, pending)
+    from wendy.inbox import acknowledge
+    acknowledge(sm, channel, pending)
 
     # ...so the retry sees nothing new and goes through. The delivered
     # synthetic must not re-block either (it used to re-block every wake turn).
@@ -295,3 +307,24 @@ def test_check_for_new_messages_includes_attachments(tmp_path, monkeypatch):
     pending = api_server.check_for_new_messages(channel)
     assert [m["message_id"] for m in pending] == [3001]
     assert pending[0]["attachments"] == att
+
+
+def test_attachment_failure_closes_previously_opened_files(monkeypatch):
+    from unittest.mock import Mock
+
+    import discord
+
+    from wendy.platforms import discord as delivery
+    opened = Mock()
+    monkeypatch.setattr(delivery, '_validate_attachment_path', lambda _: None)
+    monkeypatch.setattr(discord, 'File', Mock(side_effect=[opened, PermissionError()]))
+    kwargs, error = _build_discord_send_kwargs({'attachments': ['first', 'second']}, 7)
+    assert error and kwargs == {}
+    opened.close.assert_called_once()
+
+
+@pytest.mark.parametrize('body', [{'attachments': 'path'}, {'attachments': [None]},
+                                  {'attachments': ['x'] * 11}, {'content': 42}])
+def test_malformed_send_fails_validation(body):
+    kwargs, error = _build_discord_send_kwargs(body, 7)
+    assert error and kwargs == {}

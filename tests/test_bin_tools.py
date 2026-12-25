@@ -258,3 +258,52 @@ def test_format_message_with_attachments():
     })
     assert "attachment:" in line
     assert "cat.png" in line
+
+
+def test_task_summary_omits_context_and_keeps_worker_evidence():
+    task = _load("wtask")
+    data = dict(bd_id="demo", title="Read", phase="succeeded", model="sonnet",
+                prerequisites="[]", context="long private excerpt", note="Done", attempt_id="a",
+                messages=[dict(id=4, acknowledged_at="now", delivered_at="now", text="Check again")],
+                attempts=[dict(id="a", last_activity=None, started_at=None, log_path="agent.log",
+                               checkpoint="Read 776", report=dict(summary="Done", verification=["verified"],
+                                                                 artifacts=["report.md"], remaining=[]))])
+    text = task.format_response("show", data)
+    assert "long private excerpt" not in text
+    assert all(key in text for key in ("Read 776", "Done", "report.md", "verified", "acknowledged", "agent.log"))
+    assert task.parser().parse_args(["show", "demo", "--json"]).json
+    assert task.parser().parse_args(["--json", "show", "demo"]).json
+
+
+def test_worker_finish_from_file_and_stdin(tmp_path, monkeypatch):
+    import io
+    import json
+    task = _load("wtask")
+    requests = []
+    monkeypatch.setattr(task, "request", lambda body: requests.append(body) or {"saved": True})
+    report = dict(summary="It's done.\nNo $(command) or special chars lost: )", verification=["signed"],
+                  remaining=["device test"], validation="build-only", artifacts=["/build.zip"])
+    file = tmp_path / "report.json"
+    file.write_text(json.dumps(report),encoding='utf-8')
+    assert task.main(['finish','--file',str(file)]) == 0
+    monkeypatch.setattr(task.sys,'stdin',io.StringIO(json.dumps(report)))
+    assert task.main(['finish','--file','-']) == 0
+    assert requests == [dict(command='finish', report=dict(report,outcome='succeeded'))]*2
+    assert task.main(['finish','--file',str(file),'--check','other']) == 1
+    for invalid in ('{', '[]', '{"verified":true}', ' '*131073):
+        file.write_text(invalid, encoding='utf-8')
+        assert task.main(['finish','--file',str(file)]) == 1
+    assert len(requests) == 2
+    assert task.main(['finish','ok','--check','tests','--validation','runtime-tested']) == 0
+    assert requests[-1]['report']['verification'] == ['tests']
+
+
+def test_build_record_fingerprint(tmp_path):
+    import hashlib
+    task = _load('wtask')
+    path = tmp_path / 'artifact.zip'
+    path.write_bytes(b'version A')
+    args = vars(task.parser().parse_args(['record','demo','v1','--stage','accepted','--artifact',str(path)]))
+    task.prepare_record(args)
+    assert args['sha256'] == hashlib.sha256(b'version A').hexdigest()
+    assert 'version A' not in str(args)

@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "echo 'Use wtask start \"title\" -d \"goal, paths, constraints, verification\" --model opus. Workers must not create tasks. Docs: /app/config/docs/bd_usage.md' >&2 && exit 2"
+            "command": "echo 'Wendy, use wtask sessions to find a project, then wtask send or wtask new. Workers cannot delegate. See /app/config/docs/bd_usage.md' >&2 && exit 2"
           }
         ]
       }
@@ -28,15 +28,6 @@
           {
             "type": "command",
             "command": "python3 /app/config/hooks/boundary.py"
-          }
-        ]
-      },
-      {
-        "matcher": "Read",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/app/config/hooks/remind_analyze_file.sh"
           }
         ]
       },

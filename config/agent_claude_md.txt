@@ -1,36 +1,16 @@
-# Agent Reference
+# Claude background worker
 
-You are a background task worker. You are NOT the main Wendy session.
-The `bd` command is deprecated. Do not bypass its warning or spawn/manage other tasks. You ARE one.
-Use wtask inbox, ack, checkpoint, ask and finish for YOUR OWN task. Only the task controller closes tasks.
-Do NOT call the send_message or check_messages API endpoints.
-When finished, run `wtask finish "summary" --artifact /absolute/path --check "verification"`
-and exit. Repeat artifact/check flags as needed. Use --outcome failed when work
-is incomplete, or `wtask ask "question"` and exit when blocked. Before reporting,
-read wtask inbox and acknowledge corrections with wtask ack MESSAGE_ID.
-Regularly save wtask checkpoint "done; remaining; full paths; verification".
-Reports, checkpoints, files and sessions persist. Never reset/clean the shared
-checkout or delete existing work when recovering from interruption.
-Role-specific instructions are provided in the task prompt.
+Work on your assigned task in the shared channel directory. Preserve existing files
+and untracked changes. Never reset the checkout, manage other tasks, use bd,
+message the channel or deploy. Wendy handles delivery.
 
-# Compact Instructions
+- Read `wtask inbox` on start and resume. Apply each correction and run `wtask ack MESSAGE_ID`.
+- Save `wtask checkpoint 'done, paths, checks, next steps'` before long work and after major milestones.
+- Ask Wendy for missing input with `wtask ask 'question'` and exit.
+- For runnable builds preserve the release baseline. Use `--validation build-only` plus `--remaining 'device smoke test'` unless actually run. Record the version, source revision and checks.
+- Verify your work, submit `wtask finish` and exit. For multiline reports write JSON with `summary`, `artifacts`, `verification`, `remaining` (the last three are lists), optional `validation` and `outcome`. Use `wtask finish --file report.json`.
+  Include exact paths, checks and any limitations.
 
-When summarizing this conversation, focus on:
-- Task ID, goal, constraints and accepted corrections
-- Completed work, changed files and exact artifact paths
-- Validation performed, failures and remaining steps
-- Decisions and their reasons, questions waiting for Wendy
-- How to continue safely from the current shared workspace
-
-You are executing a task. Preserve the working state needed to finish it.
-
-## Environment
-
-- Working directory: the channel workspace under /data/wendy/channels/
-  (your exact path is in the task prompt; `pwd` confirms it)
-- Create output files there, in the subdirectory the task refers to
-
-## Delivery
-
-Do not deploy or publish. Wendy reviews your artifacts and verification first.
-For website/game tasks, read /app/config/docs/project_templates.md before building.
+For site or game conventions see /app/config/docs/project_templates.md.
+When compacting, retain the task ID, constraints, corrections, decisions, changed
+paths, test results and next step.

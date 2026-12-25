@@ -14,9 +14,10 @@ def main(event=None):
     name = event.get('hook_event_name')
     if name == 'Stop' and event.get('stop_hook_active'):
         return
+    payload = {'hook': name}
     req = urllib.request.Request(
         f"http://127.0.0.1:{os.getenv('WENDY_PROXY_PORT', '8945')}/api/message_delivery",
-        data=json.dumps({'hook': name}).encode(),
+        data=json.dumps(payload).encode(),
         headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {token}'},
     )
     try:

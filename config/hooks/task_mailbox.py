@@ -22,7 +22,8 @@ def main(event=None):
     if inbox['phase'] == 'stopping':
         text = 'Stop requested. Preserve files, save a checkpoint if possible, and exit now.'
     elif inbox['messages']:
-        text = 'Corrections from Wendy (read, incorporate, then wtask ack ID):\n' + json.dumps(inbox['messages'])
+        text = 'Corrections from Wendy (read, incorporate, then wtask ack ID):\n' + "\n".join(
+            f"#{m['id']} {m['text']}" for m in inbox['messages'])
     elif event.get('hook_event_name') == 'Stop' and inbox['phase'] != 'finishing':
         text = 'Save your result with wtask finish, or wtask ask if blocked, before exiting. Include artifacts and verification.'
     else:

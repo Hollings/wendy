@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 
 from . import task_auth
+from .turns import current_turn
 from .worker_runtime import stop_process
 
 _LOG = logging.getLogger(__name__)
@@ -63,6 +64,7 @@ class ClientPool:
                 client.expiry.cancel()
             client.busy = True
             client.scope['active'] = True
+            client.scope['turn_id'] = current_turn.get()
             client.scope.pop('delivery_notice', None)
             client.scope.pop('automatic_delivery', None)
             return client, reused

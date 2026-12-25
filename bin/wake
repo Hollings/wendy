@@ -12,6 +12,7 @@ Accepts either a relative duration (15m, 2h) or an absolute UTC time
 (HH:MM or ISO 8601). All absolute times are interpreted as UTC.
 If a bare HH:MM is in the past, it's assumed to mean tomorrow.
 """
+import argparse
 import json
 import os
 import re
@@ -78,49 +79,34 @@ def parse_timestamp(s: str) -> int | None:
 
 
 def main():
-    if len(sys.argv) < 3:
-        print("Usage: wake <duration-or-time> <message>", file=sys.stderr)
-        print("  Duration: wake 15m \"check on the build\"", file=sys.stderr)
-        print("  UTC time: wake 14:30 \"afternoon check-in\"", file=sys.stderr)
-        sys.exit(1)
-
-    time_str = sys.argv[1]
-    message = " ".join(sys.argv[2:])
-
-    # Try duration first, then timestamp
-    delay = parse_duration(time_str)
-    is_absolute = False
-    if delay is None:
-        delay = parse_timestamp(time_str)
-        is_absolute = True
-
-    if delay is None:
-        print(f"Error: can't parse '{time_str}' as duration or UTC time", file=sys.stderr)
-        print("  Duration examples: 30s, 5m, 15m, 1h, 2h", file=sys.stderr)
-        print("  UTC time examples: 14:30, 2026-03-22T18:00", file=sys.stderr)
-        sys.exit(1)
-
-    if delay < 10:
-        print("Error: minimum delay is 10 seconds", file=sys.stderr)
-        sys.exit(1)
-
-    if delay > 86400:
-        print("Error: maximum delay is 24 hours", file=sys.stderr)
-        sys.exit(1)
-
-    channel_id = os.environ.get("WENDY_CHANNEL_ID")
-    if not channel_id:
-        print("Error: WENDY_CHANNEL_ID not set", file=sys.stderr)
-        sys.exit(1)
-
+    parser = argparse.ArgumentParser(usage='wake [--name NAME] [every] TIME MESSAGE | wake list | wake cancel NAME')
+    parser.add_argument('--name')
+    parser.add_argument('--json', action='store_true')
+    parser.add_argument('args', nargs=argparse.REMAINDER)
+    opts = parser.parse_args()
+    args = opts.args
+    body = {"channel_id": os.environ.get("WENDY_CHANNEL_ID"), "name": opts.name or "default"}
+    if not body["channel_id"]:
+        parser.error("WENDY_CHANNEL_ID not set")
+    if args == ["list"]:
+        body["action"] = "list"
+    elif args[:1] == ["cancel"]:
+        if len(args) != 2:
+            parser.error("use wake cancel NAME")
+        body.update(action="cancel", name=args[1])
+    else:
+        recurring = args[:1] == ["every"]
+        if recurring:
+            args = args[1:]
+        if len(args) < 2:
+            parser.error("provide a time and a reminder")
+        delay = parse_duration(args[0])
+        if delay is None and not recurring:
+            delay = parse_timestamp(args[0])
+        if delay is None or not 10 <= delay <= 86400:
+            parser.error("use a delay of 10 seconds to 24 hours; every requires a duration")
+        body.update(action="schedule", delay_seconds=delay, recurring=recurring, message=" ".join(args[1:]))
     port = os.environ.get("WENDY_PROXY_PORT", "8945")
-
-    body = {
-        "channel_id": channel_id,
-        "delay_seconds": delay,
-        "message": message,
-    }
-
     data = json.dumps(body).encode()
     req = urllib.request.Request(
         f"http://localhost:{port}/api/schedule_wake",
@@ -128,13 +114,23 @@ def main():
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.getenv("WENDY_API_TOKEN", "")},
     )
     try:
-        resp = urllib.request.urlopen(req)
+        resp = urllib.request.urlopen(req, timeout=10)
         result = json.loads(resp.read().decode())
-        wake_time = result.get("wake_time", "?")
-        if is_absolute:
-            print(f"Wake scheduled: {time_str} UTC ({wake_time})")
+        if opts.json:
+            print(json.dumps(result, ensure_ascii=False))
+            return
+        if body["action"] == "list":
+            for row in result["wakes"]:
+                due = datetime.fromtimestamp(row["due_at"], UTC).isoformat()
+                interval = row["interval_seconds"]
+                cadence = f"every {interval}s" if interval else "once"
+                print(f"{row['name']}  {due}  {cadence}  {row['message']}")
+            if not result["wakes"]:
+                print("No scheduled wakes.")
+        elif body["action"] == "cancel":
+            print("Schedule cancelled." if result["cancelled"] else "No such schedule.")
         else:
-            print(f"Wake scheduled: {time_str} from now ({wake_time})")
+            print(f"Wake {body['name']} scheduled: {result['wake_time']}")
     except urllib.error.HTTPError as e:
         error_body = e.read().decode()
         print(f"Error ({e.code}): {error_body}", file=sys.stderr)

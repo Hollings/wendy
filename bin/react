@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add an emoji reaction to a Discord message via Wendy's internal API.
+"""Add an emoji reaction to a message via Wendy's internal API.
 
 Usage:
     react MESSAGE_ID thumbsup
@@ -119,14 +119,15 @@ def resolve_emoji(name: str) -> str:
 
 
 def main():
-    if len(sys.argv) < 3:
+    raw = "--json" in sys.argv[1:]
+    args = [value for value in sys.argv[1:] if value != "--json"]
+    if len(args) != 2:
         print("Usage: react MESSAGE_ID EMOJI_NAME", file=sys.stderr)
         print("       react MESSAGE_ID thumbsup", file=sys.stderr)
         print(f"\nAvailable emoji names: {', '.join(sorted(EMOJI_MAP))}", file=sys.stderr)
         sys.exit(1)
 
-    message_id = sys.argv[1]
-    emoji_name = sys.argv[2]
+    message_id, emoji_name = args
 
     # Resolve emoji: check the map, otherwise pass through as-is (for unicode or custom emoji)
     emoji = resolve_emoji(emoji_name)
@@ -152,6 +153,9 @@ def main():
     try:
         resp = urllib.request.urlopen(req)
         result = json.loads(resp.read().decode())
+        if raw:
+            print(json.dumps(result, ensure_ascii=False))
+            sys.exit(int(not result.get("success") or any(r.get("error") for r in result.get("results", []))))
         if not result.get("success"):
             print(json.dumps(result, indent=2), file=sys.stderr)
             sys.exit(1)

@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from wendy.cli import (
     build_cli_command,
-    build_nudge_prompt,
     extract_forked_session_id,
     get_permissions_for_channel,
 )
+from wendy.prompt import build_nudge_prompt
 
 # =========================================================================
 # Permissions
@@ -174,7 +174,7 @@ def test_jsonl_overloaded_ignores_conversation_content():
     """Conversation content quoting the literal string must not kill the CLI."""
     import json as _json
 
-    from wendy.cli import _jsonl_line_is_overloaded
+    from wendy.model_stream import _jsonl_line_is_overloaded
 
     user = _json.dumps({"type": "user", "message": {"content": "my log says overloaded_error"}})
     assert not _jsonl_line_is_overloaded(user)
@@ -185,7 +185,7 @@ def test_jsonl_overloaded_ignores_conversation_content():
 def test_jsonl_overloaded_detects_api_error_entries():
     import json as _json
 
-    from wendy.cli import _jsonl_line_is_overloaded
+    from wendy.model_stream import _jsonl_line_is_overloaded
 
     api_err = _json.dumps({
         "type": "assistant", "isApiErrorMessage": True,
@@ -198,14 +198,14 @@ def test_jsonl_overloaded_detects_api_error_entries():
 
 
 def test_jsonl_overloaded_partial_or_plain_lines():
-    from wendy.cli import _jsonl_line_is_overloaded
+    from wendy.model_stream import _jsonl_line_is_overloaded
 
     assert not _jsonl_line_is_overloaded('{"type": "assistant", "overloaded_error')  # torn mid-write
     assert not _jsonl_line_is_overloaded("nothing to see here")
 
 
 def test_stream_event_overloaded_precision():
-    from wendy.cli import _stream_event_is_overloaded
+    from wendy.model_stream import _stream_event_is_overloaded
 
     assert not _stream_event_is_overloaded({"type": "assistant", "message": {}})
     assert not _stream_event_is_overloaded({"type": "user"})
@@ -274,10 +274,10 @@ async def test_stream_watcher_natural_exit_is_not_overloaded(tmp_path, monkeypat
     re-running a perfectly successful turn."""
     import asyncio
 
-    from wendy import cli
+    from wendy import model_stream
 
     # Keep the stream log out of /data on dev machines.
-    monkeypatch.setattr(cli, "append_to_stream_log", lambda event, channel_id: None)
+    monkeypatch.setattr(model_stream, "append_to_stream_log", lambda event, channel_id: None)
 
     session_jsonl = tmp_path / "session.jsonl"
     session_jsonl.write_text('{"type": "assistant", "message": {}}\n')
@@ -297,7 +297,7 @@ async def test_stream_watcher_natural_exit_is_not_overloaded(tmp_path, monkeypat
         reader.feed_eof()
 
     eof_task = asyncio.ensure_future(feed_eof_later())
-    events, usage = await cli._stream_cli_output(
+    events, usage = await model_stream._stream_cli_output(
         proc, channel_id=1, idle_timeout=5, max_runtime=30,
         session_jsonl=session_jsonl,
     )
@@ -315,9 +315,9 @@ async def test_stream_watcher_real_overload_still_raises(tmp_path, monkeypatch):
 
     import pytest
 
-    from wendy import cli
+    from wendy import model_stream
 
-    monkeypatch.setattr(cli, "append_to_stream_log", lambda event, channel_id: None)
+    monkeypatch.setattr(model_stream, "append_to_stream_log", lambda event, channel_id: None)
 
     session_jsonl = tmp_path / "session.jsonl"
     session_jsonl.write_text("")
@@ -336,15 +336,15 @@ async def test_stream_watcher_real_overload_still_raises(tmp_path, monkeypatch):
             }) + "\n")
 
     # Speed the watcher's poll up for the test.
-    orig_watch = cli._watch_session_for_overloaded
+    orig_watch = model_stream._watch_session_for_overloaded
 
     def fast_watch(session, p, poll_interval=3.0):
         return orig_watch(session, p, poll_interval=0.05)
 
-    monkeypatch.setattr(cli, "_watch_session_for_overloaded", fast_watch)
+    monkeypatch.setattr(model_stream, "_watch_session_for_overloaded", fast_watch)
 
     async def run_stream():
-        return await cli._stream_cli_output(
+        return await model_stream._stream_cli_output(
             proc, channel_id=1, idle_timeout=5, max_runtime=30,
             session_jsonl=session_jsonl,
         )
@@ -357,7 +357,7 @@ async def test_stream_watcher_real_overload_still_raises(tmp_path, monkeypatch):
 
     writer = asyncio.ensure_future(grow_session_then_wait())
     closer = asyncio.ensure_future(close_stdout_on_kill())
-    with pytest.raises(cli.ClaudeCliError) as excinfo:
+    with pytest.raises(model_stream.ClaudeCliError) as excinfo:
         await run_stream()
     await writer
     await closer

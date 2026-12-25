@@ -150,3 +150,22 @@ async def handle_game_logs(request: web.Request) -> web.Response:
                 return web.json_response(await resp.json())
     except aiohttp.ClientError as e:
         return web.json_response({"name": name, "logs": f"Connection error: {e}"})
+
+async def handle_deployment_management(request: web.Request) -> web.Response:
+    kind = request.match_info["kind"]
+    token = WENDY_DEPLOY_TOKEN if kind == "site" else WENDY_GAMES_TOKEN
+    if not token:
+        return web.json_response({"error": "Deployment credential missing"}, status=503)
+    path = f"/api/deployments/{kind}"
+    if request.method == "POST":
+        name = request.match_info["name"]
+        if not _GAME_NAME_RE.fullmatch(name):
+            return web.json_response({"error": "Invalid deployment name"}, status=400)
+        path += f"/{name}/{request.match_info['action']}"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
+            async with session.request(request.method, WENDY_WEB_URL + path, allow_redirects=False,
+                                       headers={"Authorization": f"Bearer {token}"}) as response:
+                return web.json_response(await response.json(), status=response.status)
+    except (aiohttp.ClientError, TimeoutError):
+        return web.json_response({"error": "Deployment service unavailable; check inventory before retrying"}, status=502)

@@ -14,7 +14,11 @@ def main():
     commands.add_parser('status')
     commands.add_parser('messages').add_argument('value', choices=('manual', 'auto'))
     commands.add_parser('client').add_argument('value', choices=('warm', 'cold'))
+    parser.add_argument('--json', action='store_true')
+    for subparser in commands.choices.values():
+        subparser.add_argument('--json', action='store_true', default=argparse.SUPPRESS)
     args = vars(parser.parse_args())
+    raw = args.pop('json')
     token = os.getenv('WENDY_API_TOKEN')
     if not token:
         print('wenv requires a Wendy conversation; workers cannot change these preferences.', file=sys.stderr)
@@ -26,7 +30,14 @@ def main():
     )
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
-            print(json.dumps(json.load(response), indent=2))
+            data = json.load(response)
+            if raw:
+                print(json.dumps(data))
+            else:
+                current = data['environment']
+                print(f"Messages {current['messages']} | Client {current['client']} | {data['scope']}")
+                if args['command'] != 'status':
+                    print(data['instructions'])
     except urllib.error.HTTPError as exc:
         print(exc.read().decode(errors='replace'), file=sys.stderr)
         return 1

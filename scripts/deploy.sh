@@ -24,7 +24,7 @@ DEFAULT_TARGET=$(basename "$PROJECT_PATH")
 TARGET_URL="${2:-$DEFAULT_TARGET}"
 # Use current directory as base (Wendy runs from her channel folder)
 PROJECT_DIR="${PWD}/${PROJECT_PATH}"
-PROXY_URL="${WENDY_PROXY_URL:-http://localhost:8945}"
+PROXY_URL="${WENDY_PROXY_URL:-http://localhost:${WENDY_PROXY_PORT:-8945}}"
 
 # Colors for output
 RED='\033[0;31m'
@@ -69,6 +69,10 @@ if [[ ! -d "$PROJECT_DIR" ]]; then
     error "Project path '$PROJECT_PATH' not found in your folder/"
 fi
 
+if [[ -z "${WENDY_API_TOKEN:-}" ]]; then
+    error "Site deployment requires a Wendy controller session"
+fi
+
 # Validate target URL
 if [[ ! "$TARGET_URL" =~ ^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$|^[a-z0-9]$ ]]; then
     error "Target URL '$TARGET_URL' must be lowercase alphanumeric with hyphens, 1-32 chars, cannot start/end with hyphen"
@@ -107,7 +111,8 @@ fi
 info "Detected: ${DEPLOY_TYPE} (found $(if $HAS_SERVER_TS; then echo 'server.ts'; else echo 'index.html'; fi))"
 
 # Create tarball
-TMP_TAR="/tmp/deploy_${TARGET_URL}_$$.tar.gz"
+TMP_TAR=$(mktemp)
+trap 'rm -f "$TMP_TAR"' EXIT
 echo "Creating tarball of $PROJECT_DIR..."
 tar -czf "$TMP_TAR" -C "$PROJECT_DIR" --exclude='node_modules' --exclude='.git' .
 
@@ -117,22 +122,18 @@ SIZE_KB=$((SIZE / 1024))
 echo "Tarball size: ${SIZE} bytes (~${SIZE_KB}KB)"
 
 if [[ $SIZE -gt $MAX_SIZE ]]; then
-    rm -f "$TMP_TAR"
     error "Project too large (max ${MAX_SIZE_HUMAN}). Current size: ${SIZE_KB}KB"
 fi
 
 # Deploy via internal API
 echo "Deploying '$PROJECT_PATH' to ${FINAL_URL}..."
-RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${PROXY_URL}${API_ENDPOINT}" \
-    -F "name=${TARGET_URL}" \
-    -F "files=@${TMP_TAR}")
+RESPONSE=$(printf 'Authorization: Bearer %s\n' "$WENDY_API_TOKEN" | \
+    curl -sS -w "\n%{http_code}" -X POST "${PROXY_URL}${API_ENDPOINT}" \
+    -H @- -F "name=${TARGET_URL}" -F "files=@${TMP_TAR};filename=project.tar.gz")
 
 # Parse response
 HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
 BODY=$(echo "$RESPONSE" | sed '$d')
-
-# Clean up
-rm -f "$TMP_TAR"
 
 # Check result
 if [[ "$HTTP_CODE" != "200" ]]; then
