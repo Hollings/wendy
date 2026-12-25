@@ -1,0 +1,40 @@
+# Use scripts/installation.py to select the private project and credentials.
+# This is a standalone file. Never overlay the production Compose project.
+name: ${WENDY_PROJECT:?use scripts/installation.py}
+services:
+  bot:
+    build:
+      context: ../..
+      dockerfile: deploy/isolated/Dockerfile
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      WENDY_PLATFORM: colibri
+      WENDY_INSTALLATION_FILE: /etc/wendy/installation.json
+      WENDY_BASE_DIR: /data/wendy
+      CLAUDE_CONFIG_DIR: /home/wendy/.claude
+      COLIBRI_STORE_DIR: /var/lib/colibri
+      WENDY_CHATGPT_FALLBACK: "0"
+      WENDY_CACHE_PROXY: "0"
+      WENDY_WEB_URL: ""
+      WENDY_PUBLIC_URL: ""
+      COLIBRI_IDENTIFIER:
+      COLIBRI_SERVICE:
+      CLAUDE_CODE_OAUTH_TOKEN:
+    volumes:
+      - type: bind
+        source: ${WENDY_PROFILE:?use scripts/installation.py}/installation.json
+        target: /etc/wendy/installation.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - data:/data/wendy
+      - sessions:/home/wendy/.claude
+      - connector:/var/lib/colibri
+
+volumes:
+  data:
+  sessions:
+  connector:

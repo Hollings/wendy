@@ -1,0 +1,23 @@
+# Only application source may enter this build context. In particular, omit the
+# production config, .runtime, all local env files and installed dependencies.
+**
+!requirements.txt
+!bin/msg
+!bin/msgs
+!bin/react
+!bin/history-search
+!bin/wake
+!memory_protocol/__init__.py
+!services/colibri/package.json
+!services/colibri/package-lock.json
+!services/colibri/host.mjs
+!services/colibri/connector.mjs
+!wendy/**/*.py
+# Prune entire runtime trees before the client tries to walk restricted folders.
+.runtime
+.git
+.venv
+.claude
+.beads
+config
+services/colibri/node_modules
