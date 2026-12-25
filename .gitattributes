@@ -1,4 +1,6 @@
-* text=auto
+# LF everywhere, on every platform: the checkout is what gets deployed to Linux,
+# and a Windows checkout must not hand it CRLF scripts or config.
+* text=auto eol=lf
 *.sh text eol=lf
 bin/* text eol=lf
 scripts/* text eol=lf
