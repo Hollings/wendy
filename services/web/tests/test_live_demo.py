@@ -32,7 +32,8 @@ def client_for(reader):
 def headers(client):
     response = client.post("/api/brain/auth", json={"code": "live"})
     assert response.status_code == 200
-    return {"Authorization": "Bearer " + response.json()["token"]}
+    assert "token" not in response.json()
+    return {}
 
 
 def test_bridge_preserves_metadata_and_rejects_mutations():
@@ -59,9 +60,8 @@ def test_bridge_forwards_bounded_log_cursors_and_validates_task_ids():
 
 def test_bridge_replays_real_envelopes_after_local_authentication():
     with client_for(Reader()) as client:
-        auth = headers(client)
-        token = auth["Authorization"].removeprefix("Bearer ")
-        with client.websocket_connect("/ws/brain?token=" + token, headers={"Origin": "http://127.0.0.1:5174"}) as socket:
+        headers(client)
+        with client.websocket_connect("/ws/brain", headers={"Origin": "http://127.0.0.1:5174"}) as socket:
             assert socket.receive_json()["type"] == "channels_map"
             assert socket.receive_json()["beads"][0]["phase"] == "cancelled"
             assert socket.receive_json()["event"]["subtype"] == "init"

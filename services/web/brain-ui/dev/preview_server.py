@@ -10,12 +10,17 @@ ui_dir = Path(__file__).resolve().parents[1]
 project = ui_dir.parents[2]
 preview = project / ".venv" / "brain-preview"
 preview.mkdir(parents=True, exist_ok=True)
-os.environ.update(BRAIN_ACCESS_CODE="preview", BRAIN_SECRET="local-preview-only",
+os.environ.update(BRAIN_ACCESS_CODE="preview",
                   SITES_DIR=str(preview / "sites"), GAMES_DIR=str(preview / "games"),
                   WENDY_DB_PATH=str(preview / "unused.db"))
 sys.path.insert(0, str(ui_dir.parent))
+import auth  # noqa: E402
 import brain  # noqa: E402
-import main  # noqa: E402
+import dashboard  # noqa: E402
+
+auth.ORIGIN = "http://127.0.0.1:5173"
+auth.COOKIE = "wendy_preview"
+auth.SECURE = False
 import uvicorn  # noqa: E402
 
 fixture = json.loads(subprocess.check_output(
@@ -34,8 +39,9 @@ task_lines = [json.dumps(frame["event"]) for frame in fixture["frames"] if frame
 (brain.ORCHESTRATOR_LOGS_DIR / "agent_wd-41_preview.log").write_text("\n".join(task_lines) + "\n", encoding="utf-8")
 
 
-@main.app.on_event("startup")
+@dashboard.app.on_event("startup")
 async def preview_controls():
+    brain.start_watcher()
     async def controls():
         flag = preview / "disconnect"
         while True:
@@ -49,4 +55,4 @@ async def preview_controls():
 
 if __name__ == "__main__":
     print("Fictional preview only. Open http://127.0.0.1:5173 and use access code: preview")
-    uvicorn.run(main.app, host="127.0.0.1", port=8000, log_level="warning")
+    uvicorn.run(dashboard.app, host="127.0.0.1", port=8000, log_level="warning")

@@ -1,0 +1,703 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>wendy / brain · Activity preview</title>
+<style>
+:root{color-scheme:dark;--bg:#111419;--surface:#15191f;--raised:#1b2028;--hover:#1b222d;--line:#2b323d;--hair:#242b34;--text:#d0d6df;--bright:#eef2f9;--muted:#96a2b3;--dim:#8491a4;--blue:#94b7ef;--mint:#62d5a6;--orange:#efbe72;--purple:#c4a1ff;--red:#f18a8a;--cyan:#73d7e8;--selected:#1b2a3d;--mono:Consolas,'SFMono-Regular','Liberation Mono',monospace}
+:root.light{color-scheme:light;--bg:#fafbfd;--surface:#f3f5f8;--raised:#e6ebf1;--hover:#edf2f9;--line:#cfd7e1;--hair:#dce2ea;--text:#384657;--bright:#142033;--muted:#56677a;--dim:#627287;--blue:#335f99;--mint:#147455;--orange:#8a5309;--purple:#7242b6;--red:#b12f41;--cyan:#137289;--selected:#e0ebfa}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.5 var(--mono);-webkit-font-smoothing:antialiased}
+button,input{font:inherit;color:inherit;background:none;border:0;margin:0;min-width:0}button{cursor:pointer;padding:0;text-align:left}
+button:hover{color:var(--bright)}button:focus-visible,input:focus-visible,summary:focus-visible{outline:1px solid var(--blue);outline-offset:-2px}
+svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.45;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;flex-shrink:0}
+p,h1,h2,h3,pre{margin:0}strong,h2,h3{color:var(--bright);font-weight:600}small,.small{font-size:12px}code,pre{font-family:inherit}
+.flex,.between,.group,.tool,.badge,.with{display:flex;align-items:center;gap:8px}.between{justify-content:space-between}.grow{flex:1;min-width:0}.dim{color:var(--dim)}.muted{color:var(--muted)}.blue{color:var(--blue)}.mint{color:var(--mint)}.orange{color:var(--orange)}.purple{color:var(--purple)}.red{color:var(--red)}.cyan{color:var(--cyan)}
+.kicker{font-size:11px;letter-spacing:.085em;font-weight:500;text-transform:uppercase;color:var(--muted)}
+.ellipsis{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#app{height:100vh;height:100dvh;display:grid;grid-template-columns:220px minmax(0,1fr);grid-template-rows:49px minmax(0,1fr);overflow:hidden}
+.logo,header{border-bottom:1px solid var(--line);background:var(--surface);padding:0 17px}
+.logo{gap:10px;border-right:1px solid var(--line);font-weight:700;color:var(--bright);letter-spacing:.02em;font-size:15px}
+.logo svg{width:22px;height:22px;color:var(--blue)}.logo i{color:var(--dim);font-weight:400;font-style:normal}
+header{gap:16px;min-width:0}.tabs{display:flex;height:100%;gap:18px}.tab{display:flex;align-items:center;gap:8px;position:relative;color:var(--muted);height:100%;padding:0 4px;font-size:13px}
+.tab.on{color:var(--bright)}.tab.on:after{content:"";position:absolute;bottom:-1px;left:0;right:0;height:2px;background:var(--blue)}
+.count{font-size:11px;padding:0 5px;background:var(--raised);border-radius:3px;line-height:18px;color:var(--muted)}
+.tool{padding:5px 9px;line-height:19px;font-size:12px;border:1px solid var(--line);border-radius:4px;justify-content:center}
+.tool:hover,.icon:hover{background:var(--raised)}.icon{color:var(--muted);padding:5px;border-radius:3px;display:inline-flex;align-items:center;justify-content:center}
+.dot{display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%;flex-shrink:0}
+aside{display:flex;flex-direction:column;background:var(--surface);border-right:1px solid var(--line);min-height:0}
+.side-scroll{overflow:auto;flex:1}.side-section{padding:18px 0 13px;border-bottom:1px solid var(--line)}
+.side-section:last-child{border:0}.side-section>.kicker{padding:0 16px;margin-bottom:10px}.side-item{display:block;width:100%;padding:8px 16px;border-left:2px solid transparent}
+.side-item:hover,.item:hover,.event:hover{background:var(--hover)}
+.side-item.sel{background:var(--selected);border-color:var(--blue);color:var(--bright)}
+.ctx{height:2px;background:var(--line);display:block;margin:6px 0 3px}.ctx i{display:block;height:100%;background:var(--blue);opacity:.85}
+.side-item .small{margin-top:3px}.project{display:flex;gap:8px;align-items:center;padding-top:7px;padding-bottom:7px}
+.project svg{color:var(--dim);width:15px}.side-foot,.foot{border-top:1px solid var(--line);font-size:11px;color:var(--muted);padding:0 16px;min-height:35px}
+main{min-width:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(348px,28vw,448px)}
+.stream{display:flex;flex-direction:column;min-width:0;min-height:0}.toolbar{gap:14px;padding:10px 16px;border-bottom:1px solid var(--line);min-height:54px}
+.segments{display:flex;align-items:center;gap:2px}.seg{font-size:12px;color:var(--muted);line-height:28px;padding:0 10px;white-space:nowrap;border-radius:3px;border:1px solid transparent}
+.seg.sel{color:var(--bright);border-color:var(--line);background:var(--raised)}.seg:hover{background:var(--raised)}
+.search{color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:0 8px;flex:1;max-width:270px;min-width:120px;background:var(--surface)}
+.search input{font-size:12px;padding:6px 0;line-height:18px;flex:1;color:var(--text);outline:0}.search input::placeholder{color:var(--dim)}.search:focus-within{border-color:var(--blue)}kbd{font:11px var(--mono);color:var(--dim);border:1px solid var(--line);padding:0 4px;border-radius:3px}
+#rows,.ins-body,.side-scroll{scrollbar-width:thin;scrollbar-color:var(--line) transparent}#rows{overflow:auto;flex:1}
+.subhead{position:sticky;top:0;background:var(--surface);height:33px;border-bottom:1px solid var(--line);padding:0 18px;z-index:2;font-size:11px;color:var(--muted)}
+.item{position:relative;display:grid;grid-template-columns:62px 21px minmax(0,1fr);gap:13px;align-items:start;width:100%;padding:14px 18px;border-bottom:1px solid var(--hair)}
+.item.sel,.event.sel{background:var(--selected);box-shadow:inset 2px 0 var(--blue)}
+.item .time{font-size:12px;color:var(--muted);padding-top:1px}
+.item .node{display:flex;align-items:center;justify-content:center;height:20px}.node svg{width:17px;height:17px}
+.item .node:after{content:'';position:absolute;top:39px;bottom:5px;width:1px;background:var(--line)}
+.linehead{min-height:20px;gap:12px}.linehead .with{min-width:0}.linehead .who{color:var(--bright);font-weight:600}.body-text{margin-top:4px;line-height:1.55;overflow-wrap:anywhere;text-wrap:pretty}
+.item .work-title{font-weight:600;color:var(--bright);font-size:14px;line-height:21px;margin:5px 0 2px}
+.meta{display:flex;flex-wrap:wrap;align-items:center;gap:5px 14px;color:var(--muted);font-size:12px;margin-top:7px}
+.meta .with{gap:5px}.meta svg,.small svg{width:14px;height:14px}.meta .with:last-child{margin-left:auto}.meta .with:only-child{margin-left:0}
+.badge{font-size:12px;gap:5px;white-space:nowrap}.badge svg{width:14px;height:14px}.label{display:inline-flex;align-items:center;gap:4px;font-size:12px}
+.taskrow .body-text{color:var(--muted)}.compact{padding:10px 18px}.compact .node:after{display:none}.compact .body-text{margin-top:0}
+.foot{background:var(--surface);gap:12px;flex-wrap:wrap}.foot span{white-space:nowrap}
+.empty{padding:48px 18px;text-align:center;color:var(--muted)}
+#inspector{background:var(--surface);border-left:1px solid var(--line);min-width:0;min-height:0;display:flex;flex-direction:column}
+#inspector[hidden]{display:none}.ins-top{padding:10px 14px 10px 18px;height:54px;border-bottom:1px solid var(--line);flex-shrink:0}
+.ins-body{overflow:auto;padding-bottom:20px;flex:1}.pad{padding:18px}.ins-title{font-size:17px;line-height:1.4;margin:9px 0 11px;text-wrap:balance}
+.subtabs{height:38px;padding:0 18px;border-bottom:1px solid var(--line);gap:17px}.subtabs .tab{font-size:12px;padding:0 0}
+.block{padding:17px 18px 18px;border-bottom:1px solid var(--line)}.block:last-child{border:0}.block .kicker{margin-bottom:10px}
+.block p{line-height:1.6;overflow-wrap:anywhere}.block p+p{margin-top:8px}.click{color:var(--blue);text-decoration:none}.click:hover{text-decoration:underline;color:var(--blue)}
+.bar{height:5px;display:flex;gap:2px;margin:10px 0 9px;border-radius:2px;overflow:hidden;background:var(--line)}.bar b{background:var(--blue)}.bar i{background:var(--dim)}
+.numbers{margin-top:10px;line-height:1.85;font-variant-numeric:tabular-nums}.warn{padding-left:12px;border-left:2px solid var(--orange)}
+details{min-width:0}summary{cursor:pointer;list-style:none}summary::-webkit-details-marker{display:none}details[open]>summary .fold{transform:rotate(90deg)}
+.file{font-size:12px;margin-top:10px;padding:9px;border:1px solid var(--line);background:var(--bg);border-radius:4px}
+pre{white-space:pre-wrap;word-break:break-word;line-height:1.6;background:var(--bg);border:1px solid var(--line);padding:10px;margin:8px 0;font-size:12px;color:var(--text);border-radius:3px}
+.file pre{padding:0;border:0}.event{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:11px;padding:10px 17px;font-size:12px;border-bottom:1px solid var(--hair);width:100%;align-items:start}
+.event .body-text{display:block;margin-top:3px}.log-entry summary{border-bottom:1px solid var(--hair);font-size:12px}
+.log-entry summary:hover{background:var(--raised)}
+.path{padding:9px 18px;background:var(--surface);font-size:12px;border-bottom:1px solid var(--line)}
+.list-title{font-size:14px;margin:6px 0 3px}.open-panel{display:none}.only-mobile{display:none}.screen{position:fixed;inset:0;background:#04070b88;z-index:5}.screen[hidden]{display:none}
+@media(min-width:1550px){#app{grid-template-columns:248px minmax(0,1fr)}.item{padding:17px 24px;gap:17px}body{font-size:14px}.item .node:after{top:43px}}
+@media(max-width:1200px){#app{grid-template-columns:194px minmax(0,1fr)}.side-item{padding-left:12px;padding-right:12px}.item{grid-template-columns:55px 18px minmax(0,1fr);padding:12px;gap:10px}.toolbar{padding:10px;gap:8px}.seg{padding:0 7px}.optional{display:none}.item .node:after{top:36px}}
+@media(max-width:1030px){#app{grid-template-columns:1fr;grid-template-rows:48px minmax(0,1fr)}.logo{display:none}aside{position:fixed;top:0;bottom:0;left:0;width:246px;z-index:12;display:none}aside.shown{display:flex}.open-panel{display:inline-flex}main{grid-template-columns:minmax(0,1fr) 346px}header{padding:0 12px}}
+@media(max-width:790px){main{grid-template-columns:minmax(0,1fr)}#inspector{position:fixed;inset:0;z-index:6;border:0;width:min(100%,440px);left:auto;box-shadow:0 0 0 100vmax #05070a85}.only-mobile{display:flex}.tabs{gap:12px}.tab{font-size:12px;gap:5px}header{gap:8px}.big{display:none}.item{padding:14px}.item .node:after{top:38px}.subtabs{gap:18px}.subtabs .tab{padding:0 2px}.toolbar{flex-wrap:wrap}}
+@media(max-width:540px){.item{grid-template-columns:40px 15px minmax(0,1fr);gap:8px;padding:12px 10px}.time{font-size:11px!important}.sec{display:none}.linehead{gap:5px;flex-wrap:wrap}.meta{font-size:11px;gap:4px 10px}.item .work-title{font-size:13px}.logo,.tab svg,.tab .count,.small-hide,kbd{display:none}.item .node:after{top:36px}.toolbar{padding:8px;gap:6px}.seg{padding:0 6px}.subhead{padding:0 10px}.event{grid-template-columns:45px 1fr;padding:10px;gap:8px}.event .badge{grid-column:2}.foot{padding:0 10px;gap:4px}.search{min-width:96px}.search input{font-size:12px}.tabs{gap:9px}.tab{padding:0 2px}.group{gap:4px}.subtabs{gap:17px}.tool{padding:4px 7px}.body-text{font-size:12px}header{padding:0 8px}.label{font-size:11px}}
+
+#inspector{overflow:hidden}
+.ins-body{overscroll-behavior:contain}
+.ins-top{padding:0 18px}
+.ins-top h2{font-size:14px;font-weight:500}
+.ins-top .count{min-width:20px;text-align:center}
+.watch{display:block;width:100%;padding:18px;border-bottom:1px solid var(--line)}
+.watch:hover,.watch:focus-visible{background:var(--hover)}
+.watch .summary-title{display:block;font-size:14px;margin-top:8px;line-height:1.45;text-wrap:pretty;overflow-wrap:anywhere}
+.watch .with{min-width:0}
+.watch .meta{margin-top:12px;gap:7px}
+.watch .meta .with{gap:3px;color:var(--blue)}
+.watch:hover .meta .with{text-decoration:underline}
+.watch .latest{display:block;line-height:1.6;font-size:12px;margin-top:12px;padding:8px 10px;background:var(--bg);border-left:2px solid var(--blue);overflow-wrap:anywhere}
+.watch .latest.question{border-color:var(--orange)}
+.latest b{font-weight:500;margin-right:2px}
+.latest .snippet{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.finished-title{display:flex;align-items:center;gap:9px;padding:12px 18px;background:var(--bg);border-bottom:1px solid var(--line);font-size:12px;color:var(--muted);font-weight:500}
+.finished-title .small{margin-left:auto;font-size:11px}
+.recent{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:4px 9px;align-items:baseline;padding:12px 18px;border-bottom-color:var(--hair)}
+.recent svg{width:15px;height:15px;vertical-align:-3px}
+.recent .finished-name{font-weight:500;color:var(--text);line-height:1.45;overflow-wrap:anywhere}
+.recent:hover .finished-name{color:var(--bright)}
+.recent .age{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.recent .context{grid-column:2/-1;gap:8px;min-width:0;color:var(--muted);font-size:12px}
+.changes{font-variant-numeric:tabular-nums;display:inline-flex;gap:6px;white-space:nowrap;font-size:12px}
+.recent .changes{margin-left:auto}
+.flow{padding:19px 18px 0}
+.flow-step{position:relative;padding:0 0 23px 26px;overflow-wrap:anywhere}
+.flow-step:last-child{padding-bottom:17px}
+.flow-step:not(:last-child):after{content:'';position:absolute;top:22px;bottom:5px;left:7px;border-left:1px solid var(--line)}
+.flow-step .symbol{position:absolute;left:0;top:0;display:flex}
+.flow-step .kicker{line-height:17px;margin-bottom:7px}
+.flow-step p{line-height:1.6;text-wrap:pretty}
+.event-link{display:flex;align-items:center;gap:9px;flex-wrap:wrap;font-size:12px;color:var(--text);line-height:1.6}
+.event-link .with{gap:3px;color:var(--blue)}
+.event-link:hover .with{text-decoration:underline}
+.run-details{border-top:1px solid var(--line);font-size:12px;padding:0 18px}
+.run-details>summary{padding:12px 0;color:var(--muted);gap:10px}
+.run-details>summary:hover{color:var(--bright)}
+.run-details>div{padding:3px 0 10px}
+.run-details .check{margin-bottom:5px}
+.run-details pre{margin:5px 0 0}
+.flow .file .grow{overflow-wrap:anywhere}
+@keyframes update{from{background:var(--selected)}to{background:var(--bg)}}
+@media(prefers-reduced-motion:no-preference){.latest.arrived{animation:update .85s ease-out}.log-entry.arrived{animation:update .85s ease-out}}
+.inspect-heading{padding:15px 18px 10px}
+.ins-title{font-size:16px;line-height:1.35;margin:7px 0 10px;overflow-wrap:anywhere}
+.subtabs{flex-shrink:0}
+.log{padding-bottom:0}
+.log-entry summary{display:grid;grid-template-columns:18px 1fr 14px;gap:9px;align-items:baseline;padding:10px 16px}
+.log-entry .fold{align-self:start}
+.log-entry summary .info{overflow-wrap:anywhere}
+.log-entry .verb{font-weight:500;margin-right:3px}
+.log-entry[open] summary{background:var(--raised);border-bottom-color:transparent}
+.log-entry[open]{background:var(--raised);border-bottom:1px solid var(--hair);padding-bottom:10px}
+.log-entry pre{margin:0 15px 0 43px;overflow-wrap:anywhere}
+.log-foot{font-size:11px;border-top:1px solid var(--line);padding:0 16px;min-height:35px;flex-shrink:0}
+.log-foot button{height:100%}
+.log-foot [hidden]{display:none}
+#tasks-toggle{color:var(--blue)}
+#inspector .only-mobile{margin-right:-4px}
+.handoff .body-text{color:var(--text)}.handoff .model{white-space:nowrap}
+@media(max-height:610px){.ins-top{height:41px}.inspect-heading{padding:8px 16px}.ins-title{margin:4px 0}.subtabs{height:32px}}
+@media(max-height:420px){.inspect-heading .between,.inspect-heading button{display:none}.ins-title{margin:0;font-size:13px}}
+@media(max-width:540px){#play{min-width:27px}.tool{gap:4px}.watch{padding:16px}.ins-top{padding:0 16px}.ins-top>.with{gap:6px}.tabs#nav{gap:7px}#app header{gap:4px;padding:0 7px}.log-entry summary{gap:6px;padding:10px 12px}.log-entry pre{margin:0 12px 0 36px}}
+@media(max-width:360px){#app header{gap:2px;padding:0 4px}#app .tool{padding:4px}.tabs#nav{gap:4px}.tab{font-size:11px}#hamb{padding:4px}}
+</style>
+</head>
+<body>
+<div id="app">
+<button class="logo flex" data-view="activity"><span id="logoIcon"></span>wendy <i>/</i> brain</button>
+<header class="between"><button id="hamb" class="icon open-panel" data-action="menu" aria-label="Open navigation"></button><nav class="tabs grow" id="nav" aria-label="Views"></nav><div class="group"><span class="small muted big with"><span class="dot blue"></span>Sample replay</span><button id="tasks-toggle" class="tool only-mobile" data-action="tasks" aria-controls="inspector"></button><button id="play" class="tool" data-action="play"></button></div></header>
+<div class="screen" hidden data-action="dismiss"></div>
+<aside id="side"></aside>
+<main><section class="stream" aria-label="Activity">
+<div class="toolbar between"><div class="segments" id="modes"></div><label class="search with"><span id="glass"></span><input id="q" type="search" aria-label="Search" placeholder="Search activity…"><kbd>/</kbd></label></div>
+<div id="rows" tabindex="0"></div>
+<div class="foot between" id="foot"></div>
+</section>
+<section id="inspector" aria-label="Open tasks and details" hidden></section>
+</main></div>
+<script>
+
+
+'use strict';
+// The coordinate check follows the real run's timing and event order. Other examples
+// and all message text are illustrative. Nothing here calls the live service.
+const $=s=>document.querySelector(s)
+const paths={
+ pulse:'M1 10h4l3-7 4 14 3-7h4',list:'M7 5h11M7 10h11M7 15h11M2 5h1M2 10h1M2 15h1',
+ layers:'m10 2 8 4-8 4-8-4zM2 10l8 4 8-4M2 14l8 4 8-4',
+ menu:'M2 5h16M2 10h16M2 15h16',play:'M6 3l10 7-10 7z',pause:'M7 4v12M13 4v12',
+ search:'M14 8a6 6 0 1 0-12 0 6 6 0 1 0 12 0M12.5 12.5l5 5',
+ all:'M3 3h5v5H3zM12 3h5v5h-5zM3 12h5v5H3zM12 12h5v5h-5z',
+ check:'M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0M6 10l3 3 5-6',
+ file:'M4 2h8l4 4v12H4zM12 2v5h4M7 10h6M7 13h5',
+ folder:'M2 5h6l2 2h8v10H2z',chat:'M5 3h10a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H9l-5 3v-3a3 3 0 0 1-2-3V6a3 3 0 0 1 3-3z',
+ send:'M2 9l16-7-6 16-3-7zM9 11l9-9',task:'M10 2l7 4v8l-7 4-7-4V6zM3 6l7 4 7-4M10 10v8',
+ warn:'M10 2l9 16H1zM10 8v4M10 15h.01',cancel:'M5 5l10 10M5 15 15 5',right:'M7 4l6 6-6 6',back:'M13 4l-6 6 6 6',
+ external:'M5 15 15 5M6 5h9v9',clock:'M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0M10 5v5l4 2',
+ active:'M10 2a8 8 0 1 1-8 8M2 6l1-1M6 3l1-.5',moon:'M17 12A8 8 0 0 1 8 3a7.7 7.7 0 1 0 9 9z',
+ term:'M2 3h16v14H2zM5 7l3 3-3 3M10 13h4',retry:'M3 9a7 7 0 1 1 1 5M3 4v5h5',
+ branch:'M5 2v12M7 16a2 2 0 1 0-4 0 2 2 0 1 0 4 0M17 4a2 2 0 1 0-4 0 2 2 0 1 0 4 0M15 6c0 7-10 3-10 8',
+ hash:'M8 3 6 17M14 3l-2 14M3 8h14M3 13h14',box:'M3 3h14v14H3zM6 10l3 3 5-6',
+ fail:'M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0M7 7l6 6M7 13l6-6'
+}
+const icon=k=>`<svg viewBox="0 0 20 20" aria-hidden="true"><path d="${paths[k]}"/></svg>`
+const esc=s=>String(s??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]))
+const time=t=>`${t.slice(0,5)}<span class="sec">${t.slice(5)}</span>`
+const sample='coord-precision'
+const session='chat-lnn'
+const mark={verified:['check','mint','Verified'],running:['active','blue','Running'],needs:['warn','orange','Needs input'],failed:['fail','red','Failed'],queued:['clock','muted','Queued'],done:['check','mint','Completed'],fixed:['retry','muted','Recovered']}
+function badge(k){const [i,c,n]=mark[k];return `<span class="badge ${c}">${icon(i)}${n}</span>`}
+const demoEvents=[
+ ['Worker started','Astra 6.3 · low effort','Loaded the project brief and workspace.'],
+ ['Model request','Request 1 of 4','Usage recorded for the worker.'],
+ ['Bash','Inspect the project directory','pwd && ls -a'],
+ ['Bash result','Directory ready','Exit 0 · scratch/coordprecision'],
+ ['Model request','Request 2 of 4','Usage recorded for the worker.'],
+ ['Write','coord_precision.py','Create a reproducible check for the four coordinate estimates.'],
+ ['Write result','File saved','coord_precision.py'],
+ ['Model request','Request 3 of 4','Usage recorded for the worker.'],
+ ['Check','Run script and validate results','python3 coord_precision.py\nValidate signed ranges, spacing transition and integer cutoff.'],
+ ['Check result','Exit 0','4 claims matched. The alternate interpretation differed.\n\nint64 reach         0.974914 ly\nfloat64 at 1 mm    58.798250 AU\nint128, 0 to max    5.172175 pm/unit\nint128, min to max  2.586088 pm/unit\nfloat32 cutoff      16,777,216'],
+ ['Model request','Request 4 of 4','Usage recorded for the worker.'],
+ ['Finish','Submit verified findings','Artifact · coord_precision.py\nChecks passed. No remaining work reported.'],
+ ['Finish result','Report saved','The controller accepted the result.'],
+ ['Worker exited','Success','Worker process exited normally.']
+]
+function job(id,project,ch,at,model,state,name,summary,props={}){
+ return {id,project,ch,at,model,state,name,summary,kind:'task',...props}
+}
+function message(id,ch,at,from,summary){
+ return {id,ch,at,kind:from==='Wendy'?'sent':'in',name:from,summary}
+}
+const sampleJob=job(session,sample,'chat','13:07:59','Astra 6.3','verified','Check coordinate precision',
+ 'All four claims hold when measuring from zero to the signed maximum.',{
+ brief:'Check four coordinate estimates in Python. Compare the two interpretations of signed range.',
+ artifact:'coord_precision.py',path:'scratch/coordprecision/coord_precision.py',check:'Signed ranges, spacing transition and integer cutoff',finishedAt:'13:08:31',duration:'32s',run:'28s',wait:'4s',log:demoEvents,
+ result:'All four estimates checked out. Using the full signed int128 range halves the distance per unit.',
+ handoff:'13:07:53 · The first command rejected the brief after --dir. No task was created.\n13:07:59 · The corrected command created chat-lnn.'})
+
+const profileLog=[
+ ['Worker started','Astra 6.3 · low effort','Loaded the modding project and its save fixtures.'],
+ ['Read','save_reader.py','Found the existing migration logic.'],
+ ['Read','bindings.py','The controller loads one shared profile at startup.'],
+ ['Edit','profiles.py','Store a separate set of bindings for each character.'],
+ ['Edit','save_reader.py','Use existing bindings as the default for older saves.'],
+ ['Check','Run profile tests','pytest -q tests/test_profiles.py'],
+ ['Check result','6 profile tests passed','Exit 0 · 6 passed in 1.08s'],
+ ['Write','test_switching.py','Add character swaps and save reloads to the test suite.'],
+ ['Check','Run migration fixtures','pytest -q tests/test_migration.py'],
+ ['Check result','6 legacy saves loaded','Exit 0 · All six fixtures retained their bindings.'],
+ ['Check','Test switching characters','pytest -q tests/test_switching.py']
+]
+const base=[
+ job('coding-q1j','ds-modding','coding','12:42:08','Sol 6.1','verified','Prepare the modding tools','Installed the local toolchain and checked its version.',{finishedAt:'12:42:49',duration:'41s',check:'Compiler version and local paths',artifact:'toolchain.lock'}),
+ job('chat-b1k','bookmarks','chat','12:49:15','Sol 6.1','failed','Import saved links','The input file was missing. No changes were made.',{finishedAt:'12:49:21',duration:'6s',brief:'Import the bookmarks from the supplied export file.'}),
+ job('chat-8ss','bookmarks','chat','12:52:22','Sol 6.1','verified','Import the corrected export','Imported 48 links and skipped two duplicates.',{finishedAt:'12:52:41',brief:'Retry the import with the corrected file and remove duplicate links.',check:'48 distinct URLs in the output',duration:'19s',artifact:'links.json'}),
+ job('coding-72h','ds-modding','coding','12:58:01','Astra 6.3','verified','Read older save files','All six fixture saves loaded correctly.',{finishedAt:'12:59:15',brief:'Update the save reader so older saves still load with the default controller profile.',duration:'1m 14s',check:'6 migration fixtures',artifact:'save_reader.py',diff:{added:24,removed:6},log:[
+  ['Read','save_reader.py','Inspect the legacy save format.'],
+  ['Edit','save_reader.py','Use the default profile for saves without bindings.'],
+  ['Check','Run migration fixtures','pytest -q tests/test_migration.py'],
+  ['Check result','6 legacy saves loaded','Exit 0 · 6 passed'],
+  ['Finish','Report saved','All six fixture saves loaded correctly.']
+ ]}),
+ job('chat-3dp','drama-watch','chat','13:02:38','Sol 6.1','done','Check the weekly schedule','Found the next scheduled run and confirmed the timezone.',{finishedAt:'13:02:49',brief:'Confirm the next weekly run and its local timezone.',duration:'11s'}),
+ message('c1','coding','13:05:57','rin','can we keep separate controller profiles for each character?'),
+ job('coding-p2m','ds-modding','coding','13:06:10','Astra 6.3','running','Add per-character controller profiles','Testing profile switching with older saves.',{brief:'Save a set of bindings for each character and check that old saves still work.'}),
+ message('w0','coding','13:06:18','Wendy','yep, i’ll check that switching characters keeps your bindings intact.'),
+ job('chat-70r','field-notes','chat','13:06:42','Sol 6.1','needs','Configure the export format','Should the export include private notes or only published entries?',{brief:'Configure the local export script. Ask before including any private entries.',log:[['Read','export.toml','Visibility is unset.'],['Question','Should the export include private notes or only published entries?','The worker has paused the export until Wendy confirms the visibility setting.']]}),
+ message('m1','chat','13:07:29','rin','do those big coordinates actually fit? can you check the numbers?'),
+ message('m2','chat','13:07:41','Wendy','let me run the numbers so we can see where the precision drops.'),
+ {id:'syntax',kind:'retry',ch:'chat',at:'13:07:53',name:'Task submission',summary:'Retried with a different flag order.',detail:'wtask new coord-precision --dir scratch/coordprecision "…"\nExit 2 · unrecognized arguments\n\nNo job was created. The second command was accepted.',state:'fixed'},
+ sampleJob,
+ message('m3','chat','13:08:35','Wendy','all four check out. the 5 pm figure is for zero to max. use the full signed range and it’s 2.59 pm.')
+]
+// Each task has a stable identity. Example messages illustrate the design, not a transcript.
+const jobs=base.filter(x=>x.kind==='task')
+const projects=Array.from(new Set([...jobs].reverse().map(t=>t.project)))
+const channels={chat:['Opus 5.5','74k',37],coding:['Opus 5.5','112k',56]}
+const phases=['Queued','Inspecting the workspace','Writing coord_precision.py','Checking the four estimates','Checks passed','Saving the report','Verified','Reply sent']
+
+const limits=[0,3,6,9,10,12,14,14]
+const elapsed=[0,4,10,19,21,30,32,36]
+const lastStep=limits.length-1
+const compact=matchMedia('(max-width:790px)')
+const small=()=>compact.matches
+const state={view:'activity',mode:'summary',channel:'all',project:null,id:null,tab:'overview',step:1,run:false,event:null,drawer:false}
+let timer=null, ageTimer=null, replayEnded=null
+const seconds=t=>t.split(':').reduce((sum,part)=>sum*60+Number(part),0)
+// Tasks in the sample all finish on the same day. Once playback ends, keep
+// the one-hour window moving even when no more events arrive.
+const replayNow=()=>seconds(sampleJob.at)+elapsed[state.step]+(replayEnded===null?0:Math.floor((Date.now()-replayEnded)/1000))
+function durationSince(start,step){
+ const delta=seconds(sampleJob.at)+elapsed[step]-seconds(start)
+ return (delta>=60?Math.floor(delta/60)+'m ':'')+(delta%60)+'s'
+}
+function visibleJob(t){
+ const step=state.step
+ if(t.id==='coding-p2m'){
+  const log=profileLog.slice(0,4+step)
+  return {...t,log,duration:durationSince(t.at,step),summary:log.at(-1)[1]}
+ }
+ if(t.state==='needs')return {...t,duration:durationSince(t.at,step)}
+ if(t.id!==session||limits[step]===demoEvents.length)return t
+ return {...t,state:step===0?'queued':'running',summary:phases[step],duration:elapsed[step]+'s',artifact:null,check:null,result:null,finishedAt:null,log:demoEvents.slice(0,limits[step])}
+}
+const current=()=>base.filter(t=>state.step===lastStep||t.id!=='m3').map(visibleJob)
+const open=t=>['running','needs','queued'].includes(t.state)
+const inChannel=t=>state.channel==='all'||t.ch===state.channel
+const activeJobs=()=>current().reverse().filter(t=>open(t)&&inChannel(t)).sort((a,b)=>Number(a.state==='needs')-Number(b.state==='needs'))
+function recentJobs(now=replayNow()){
+ return current().filter(t=>t.kind==='task'&&!open(t)&&t.finishedAt&&inChannel(t))
+  .map(t=>({...t,age:now-seconds(t.finishedAt)}))
+  .filter(t=>t.age>=0&&t.age<3600).sort((a,b)=>a.age-b.age)
+}
+function changes(t){
+ const diff=t.diff
+ if(!diff||![diff.added,diff.removed].every(n=>Number.isInteger(n)&&n>=0))return ''
+ return `<span class="changes" title="Lines added and removed" aria-label="${diff.added} lines added, ${diff.removed} removed"><span class="mint">+${diff.added}</span><span class="red">−${diff.removed}</span></span>`
+}
+function logOf(t){
+ if(t.log)return t.log
+ return [['Request',t.name,t.brief||t.name],['Result',mark[t.state][2],t.summary]]
+}
+const match=(t,q)=>!q||[t.id,t.project,t.ch,t.name,t.summary,t.brief,t.artifact,t.model,t.state,t.detail,JSON.stringify(t.log)].join(' ').toLowerCase().includes(q)
+function taskMeta(t){return `<span class="small muted">${t.model} · #${t.ch}</span>`}
+function iconBtn(name,action,label){return `<button class="icon" title="${label}" aria-label="${label}" data-action="${action}">${icon(name)}</button>`}
+function nav(){
+ $('#nav').innerHTML=[['activity','pulse','Activity'],['tasks','list','Tasks'],['sessions','layers','Sessions']].map(([k,i,n])=>`<button class="tab ${state.view===k?'on':''}" data-view="${k}" ${state.view===k?'aria-current="page"':''}>${icon(i)}${n}</button>`).join('')
+ $('#logoIcon').innerHTML=icon('pulse')
+ $('#hamb').innerHTML=icon('menu')
+ $('#glass').innerHTML=icon('search')
+
+ const light=document.documentElement.classList.contains('light')
+ $('#side').innerHTML=`<div class="side-scroll">
+ <div class="between only-mobile pad"><strong>wendy / brain</strong>${iconBtn('cancel','dismiss','Close navigation')}</div>
+ <div class="side-section"><div class="kicker between">Channels<span>02</span></div>
+ <button class="side-item ${state.channel==='all'?'sel':''}" data-ch="all"><span class="with">${icon('all')} All channels</span></button>
+ ${Object.entries(channels).map(([n,[model,tokens,pct]])=>`<button class="side-item ${state.channel===n?'sel':''}" data-ch="${n}"><span class="with"><span class="blue">#</span>${n}</span>
+ <span class="small muted between"><span>${model}</span><span>${tokens} · ${pct}%</span></span><span class="ctx"><i style="width:${pct}%"></i></span></button>`).join('')}</div>
+ <div class="side-section"><div class="kicker">Recent sessions</div>
+ ${projects.slice(0,5).map(p=>`<button class="side-item project ${state.project===p?'sel':''}" data-project="${p}">${icon('folder')}<span class="grow ellipsis">${p}</span><span class="small dim">${jobs.filter(t=>t.project===p).length}</span></button>`).join('')}</div></div>
+ <div class="side-foot between"><button data-action="theme" class="with">${icon('moon')}${light?'Dark':'Light'} theme</button><span>Preview</span></div>`
+}
+
+
+function modes(){
+ const all=state.view==='activity'?[['summary','Summary'],['raw','All events'],['issues','Issues']]:state.view==='tasks'?[['all','All tasks'],['open','Open'],['closed','Finished']]:[['all','Recent'],['open','With open tasks']]
+ $('#modes').innerHTML=all.map(([v,l])=>`<button class="seg ${state.mode===v?'sel':''}" aria-pressed="${state.mode===v}" data-mode="${v}">${l}</button>`).join('')
+ $('#q').placeholder='Search '+(state.view==='activity'?'activity':state.view)+'…'
+}
+function workRow(t){
+ if(state.view==='activity'&&state.mode==='summary'&&open(t)){
+  return `<button data-pick="${t.id}" class="item handoff ${state.id===t.id?'sel':''}" aria-pressed="${state.id===t.id}">
+  <span class="time">${time(t.at)}</span><span class="node purple">${icon('task')}</span>
+  <div><div class="between linehead"><span class="with"><span class="purple ellipsis">${t.project}</span><span class="label muted">#${t.ch}</span></span>${badge(t.state)}</div>
+  <div class="body-text">${t.name} <span class="model muted small">· ${t.model}</span></div></div></button>`
+ }
+
+ const all=logOf(t)
+ const primary=state.view==='tasks'?t.name:t.project
+ return `<button data-pick="${t.id}" class="item taskrow ${state.id===t.id?'sel':''}" aria-pressed="${state.id===t.id}">
+ <span class="time">${time(t.at)}</span><span class="node purple">${icon('task')}</span>
+ <div><div class="between linehead"><div class="with"><span class="purple ellipsis">${primary}</span><span class="label muted">#${t.ch}</span></div>${badge(t.state)}</div>
+ <div class="work-title">${state.view==='tasks'?t.project:t.name}</div>
+ <div class="body-text">${t.summary}</div>
+ <div class="meta"><span>${t.model}</span><span class="with">${icon('term')}${all.length} ${all.length===1?'event':'events'}</span>${t.artifact?`<span class="with optional">${icon('file')}${t.artifact}</span>`:''}
+ ${t.handoff?'<span class="with muted" title="The command was corrected before task creation">'+icon('retry')+'1 retry</span>':''}
+ ${t.duration?`<span class="with">${icon('clock')}${t.duration}</span>`:'<span class="with">Waiting</span>'}</div>
+ </div></button>`
+}
+function simpleRow(t){
+ const sent=t.kind==='sent',retry=t.kind==='retry'
+ return `<button data-pick="${t.id}" class="item ${state.id===t.id?'sel':''} ${retry?'compact':''}" aria-pressed="${state.id===t.id}">
+ <span class="time">${time(t.at)}</span><span class="node ${retry?'orange':sent?'mint':'blue'}">${icon(retry?'retry':sent?'send':'chat')}</span>
+ <div><div class="between linehead"><div class="with"><b class="${retry?'orange':sent?'mint':'blue'}">${t.name}</b><span class="label muted">#${t.ch}</span></div>
+ ${retry?badge(t.state):`<span class="small dim">${sent?'Opus 5.5':'Discord'}</span>`}</div>
+ <div class="body-text ${retry?'muted small':''}">${t.summary}</div></div></button>`
+}
+function rawRow(t,n=-1){
+ const row=n===-1?null:logOf(t)[n],sel=state.id===t.id&&((n===-1&&state.event===null)||state.event===n)
+ const label=row?row[0]:t.kind==='task'?'Task queued':t.kind==='retry'?'Bash · exit 2':t.kind==='sent'?'Sent to Discord':'Message'
+ return `<button data-pick="${t.id}" data-index="${n}" class="event ${sel?'sel':''}"><span class="dim">${row?'#'+String(n+1).padStart(2,'0'):time(t.at)}</span><div><span class="${row?'purple':t.kind==='retry'?'orange':'blue'}">${label}</span> <span class="dim"> ${row?t.id:'#'+t.ch}</span><span class="body-text">${row?row[1]:t.kind==='task'?t.name:t.summary}</span></div><span class="small dim">${row?'saved log':t.model||''}</span></button>`
+}
+function groupRow(p,items){
+ const t=items[0],models=Array.from(new Set(items.map(i=>i.model))).join(' · ')
+ return `<button data-project="${p}" class="item"><span class="time">${time(t.at)}</span><span class="node blue">${icon('folder')}</span><div><div class="between linehead"><strong>${p}</strong>${badge(t.state)}</div><div class="body-text">${t.name}</div><div class="meta"><span>${items.length} ${items.length===1?'request':'requests'}</span><span>${models}</span><span>#${t.ch}</span><span class="with">History ${icon('right')}</span></div></div></button>`
+}
+
+function rows(){
+ const q=$('#q').value.trim().toLowerCase(), v=state.view
+ let set=current().filter(t=>inChannel(t)&&(!state.project||t.project===state.project))
+ if(v!=='activity')set=set.filter(t=>t.kind==='task').reverse()
+ if(v==='activity'&&state.mode==='summary'&&!q)set=set.filter(t=>t.id!=='syntax')
+ if(v==='activity'&&state.mode==='issues')set=set.filter(t=>['failed','needs','fixed'].includes(t.state))
+ if(v==='tasks'&&state.mode!=='all')set=set.filter(t=>open(t)===(state.mode==='open'))
+ let html='',count=0
+ if(v==='sessions'){
+   for(const p of projects){
+     const items=set.filter(t=>t.project===p)
+     if(items.some(t=>match(t,q))&&(state.mode!=='open'||items.some(open))){html+=groupRow(p,items);count++}
+   }
+ }else{
+   for(const t of set){
+     if(!match(t,q))continue
+     if(v==='activity'&&state.mode==='raw'){
+       html+=rawRow(t);count++
+       if(t.kind==='task')logOf(t).forEach((_,i)=>{html+=rawRow(t,i);count++})
+     }else{html+=t.kind==='task'?workRow(t):simpleRow(t);count++}
+   }
+ }
+ const label=state.project?`<button class="click with" data-view="sessions">${icon('back')} Sessions</button><span>/</span><strong>${state.project}</strong>`:`<span>${state.channel==='all'?'All channels':'#'+state.channel}</span>`
+ $('#rows').innerHTML=`<div class="subhead between"><div class="with">${label}</div><span>Mon, Dec 14 <span class="optional">· Pacific</span></span></div>`+(html||`<div class="empty">No matching ${v==='activity'?'events':v}. <button class="click" data-action="clear">Clear filters</button></div>`)
+ $('#foot').innerHTML=`<span>${count} ${v==='activity'?(state.mode==='raw'?'events':'entries'):v}</span><span class="ellipsis">${state.step<lastStep?'Replay · '+phases[state.step]:'Sample data · read only'}</span><span class="optional">↑ ↓ navigate &nbsp; Esc close</span>`
+}
+function block(name,content){return `<section class="block"><h3 class="kicker">${name}</h3>${content}</section>`}
+function history(t){
+ const all=current().filter(j=>j.project===t.project).reverse()
+ return block('Session history',`<p class="muted">${all.length} ${all.length===1?'request':'requests'} in ${t.project}</p>`)+all.map(j=>`<button data-locate="${j.id}" class="side-item ${t.id===j.id?'sel':''}"><span class="between">${badge(j.state)}<span class="dim small">${j.at}</span></span><div class="body-text">${j.name}</div><div class="muted small">${j.model} · ${j.id}</div></button>`).join('')
+}
+function overview(t){
+ const step=(name,symbol,color,content)=>`<section class="flow-step"><span class="symbol ${color}">${icon(symbol)}</span><h3 class="kicker">${name}</h3>${content}</section>`
+ const count=logOf(t).length
+ const activity=`<button class="event-link" data-tab="events" title="Open event log">
+  <span class="with">${count} ${count===1?'event':'events'}${icon('right')}</span>
+  ${changes(t)}<span class="muted">${t.duration||''}</span></button>`
+ const [symbol,color]=mark[t.state]
+ const label={needs:'Question for Wendy',running:'Latest activity',queued:'Waiting'}[t.state]||'Output'
+ let output=`<p>${esc(t.result||t.summary)}</p>`
+ if(t.id===session&&t.state==='verified')output+='<div class="numbers small"><div class="between"><span class="muted">Zero → max</span><span>5.172175 pm/unit</span></div><div class="between"><span class="muted">Min → max</span><span>2.586088 pm/unit</span></div></div>'
+ if(t.artifact)output+=`<details class="file"><summary class="with">${icon('file')}<span class="grow">${esc(t.artifact)}</span><span class="muted fold">${icon('right')}</span></summary><pre>${esc(t.path||'projects/'+t.project+'/'+t.artifact)}</pre></details>`
+ const flow=step('Request','chat','blue',`<p>${esc(t.brief||t.name)}</p>`)+step('Activity','term','purple',activity)+step(label,symbol,color,output)
+ let details=''
+ if(t.check)details+=`<div><span class="check mint with">${icon('check')}Worker check passed</span><p class="muted">${esc(t.check)}</p></div>`
+ if(t.finishedAt)details+=`<div><div class="between"><span class="muted">Timing</span><span>${t.at} → ${t.finishedAt}</span></div>
+ ${t.run?`<div class="bar"><i style="flex:4"></i><b style="flex:28"></b></div><div class="between"><span class="muted">${t.wait} queued</span><span class="blue">${t.run} running</span></div>`:''}</div>`
+ if(t.handoff)details+=`<div><span class="with">${icon('retry')}Submission recovered</span><pre>${esc(t.handoff)}</pre></div>`
+ return `<div class="flow">${flow}</div>`+(details?`<details class="run-details"><summary class="with"><span class="fold">${icon('right')}</span>Run details</summary>${details}</details>`:'')
+}
+
+function eventColor(kind){
+ if(kind==='Question')return 'orange'
+ if(kind==='Model request')return 'dim'
+ if(kind.endsWith('result')||kind==='Worker exited')return 'mint'
+ return 'blue'
+}
+function eventLine([kind,info,detail],index){
+ return `<details class="log-entry" id="entry-${index}">
+  <summary><span class="dim">${String(index+1).padStart(2,'0')}</span>
+  <span class="info"><span class="verb ${eventColor(kind)}">${esc(kind)}</span> ${esc(info)}</span>
+  <span class="dim fold">${icon('right')}</span></summary><pre>${esc(detail)}</pre></details>`
+}
+function watchRow(t){
+ const events=logOf(t)
+ const [kind,info,detail]=events.at(-1)||['Queued','Waiting for a worker']
+ const snippet=['Check','Bash'].includes(kind)?detail.split('\n')[0]:info
+ return `<span class="between"><span class="with"><span class="purple ellipsis">${t.project}</span><span class="small muted">#${t.ch}</span></span>${badge(t.state)}</span>
+ <strong class="summary-title">${t.name}</strong>
+ <span class="latest ${t.state==='needs'?'question':''}"><span class="snippet"><b class="${eventColor(kind)}">${esc(kind)}</b> ${esc(snippet)}</span></span>
+ <span class="meta"><span>${t.model}</span>${t.duration?`<span class="dim">·</span><span class="elapsed">${t.duration}</span>`:''}
+ <span class="with">${events.length} ${events.length===1?'event':'events'}${icon('right')}</span></span>`
+}
+function finishedRow(t){
+ const [symbol,color,status]=mark[t.state]
+ const age=t.age<60?'just now':Math.floor(t.age/60)+'m ago'
+ return `<span class="${color}" role="img" aria-label="${status}" title="${status}">${icon(symbol)}</span>
+ <span class="finished-name">${esc(t.name)}</span>
+ <span class="age" title="Finished at ${t.finishedAt}">${age}</span>
+ <span class="context with"><span class="ellipsis">${esc(t.project)}</span><span class="dim">#${t.ch}</span>${changes(t)}</span>`
+}
+function watchList(body,jobs,recent=recentJobs()){
+ // Refresh when a visible age changes, including when a row reaches one hour.
+ if(replayEnded!==null&&recent.length){
+  const next=Math.min(...recent.map(t=>60-t.age%60))
+  ageTimer=setTimeout(inspect,next*1000-(Date.now()-replayEnded)%1000)
+ }
+ const all=[...jobs,...recent]
+ body.querySelectorAll('[data-watch]').forEach(b=>{if(!all.some(t=>t.id===b.dataset.watch))b.remove()})
+ if(!all.length){body.innerHTML='<div class="empty">No open or recently finished tasks</div>';return}
+ body.querySelector('.empty')?.remove()
+ let divider=body.querySelector('.finished-title')
+ if(!recent.length)divider?.remove()
+ else{
+  if(!divider){
+   divider=document.createElement('h3')
+   divider.className='finished-title'
+   divider.innerHTML='Finished <span class="count"></span><span class="small">Last hour</span>'
+  }
+  divider.querySelector('.count').textContent=recent.length
+ }
+ all.forEach((t,i)=>{
+  const finished=!open(t)
+  if(i===jobs.length&&body.children[i]!==divider)body.insertBefore(divider,body.children[i]||null)
+  const position=finished?i+1:i
+  let b=body.querySelector(`[data-watch="${t.id}"]`)
+  if(!b){
+   b=document.createElement('button')
+   b.dataset.watch=t.id
+  }
+  if(body.children[position]!==b)body.insertBefore(b,body.children[position]||null)
+  const version=[t.state,logOf(t).length,finished?Math.floor(t.age/60):''].join('/')
+  if(b.dataset.version===version){
+   const elapsed=b.querySelector('.elapsed')
+   if(elapsed)elapsed.textContent=t.duration
+   return
+  }
+  b.className=finished?'watch recent':'watch'
+  b.title=finished?'Open task overview':'Open the full event log'
+  b.innerHTML=finished?finishedRow(t):watchRow(t)
+  if(b.dataset.version&&!finished)b.querySelector('.latest').classList.add('arrived')
+  b.dataset.version=version
+ })
+}
+function closeButton(){return `<span class="only-mobile">${iconBtn('cancel','close','Close sidebar')}</span>`}
+const atEnd=el=>el.scrollHeight-el.scrollTop-el.clientHeight<12
+function latest(){
+ const log=$('.ins-body.log')
+ if(!log)return
+ const end=atEnd(log)
+ $('#jump').hidden=end
+ $('#log-end').hidden=!end
+}
+function renderLog(body,t){
+ const events=logOf(t)
+ const follow=atEnd(body)
+ if(body.children.length>events.length)body.replaceChildren()
+ if(!events.length){body.innerHTML='<div class="empty">Waiting for a worker</div>';latest();return}
+ body.querySelector('.empty')?.remove()
+ const start=body.children.length
+ if(start<events.length){
+  body.insertAdjacentHTML('beforeend',events.slice(start).map((row,i)=>eventLine(row,start+i)).join(''))
+  if(start)body.lastElementChild.classList.add('arrived')
+ }
+ if(!start&&state.event!==null){
+  const entry=$('#entry-'+state.event)
+  if(entry){entry.open=true;entry.scrollIntoView({block:'nearest'})}
+ }else if(follow&&start<events.length)body.scrollTop=body.scrollHeight
+ latest()
+}
+function taskHeading(t){
+ return `<button class="click with small" data-project="${t.project}">${icon('folder')}${t.project}${icon('right')}</button><h2 class="ins-title">${t.name}</h2>
+ <div class="between">${badge(t.state)}${taskMeta(t)}</div>`
+}
+function eventSummary(t){
+ return `<div class="pad"><span class="muted small">${t.at} · ${t.kind==='sent'?'Opus 5.5 → Discord':t.kind==='retry'?'Bash · exit 2':'Discord'}</span><h2 class="ins-title">${t.name}</h2><p>${t.summary}</p></div>`+
+ (t.kind==='retry'?block('Retry',`<pre>${t.detail}</pre><button class="click with" data-locate="${session}">View accepted task ${icon('right')}</button>`):'')
+}
+let listScroll=0
+function inspect(){
+ clearTimeout(ageTimer)
+ const panel=$('#inspector'),t=current().find(v=>v.id===state.id),jobs=activeJobs()
+ const drawer=small()&&state.drawer
+ panel.hidden=small()&&!drawer
+ for(const node of document.querySelectorAll('header,.stream,#side'))node.inert=drawer
+ $('#tasks-toggle').setAttribute('aria-expanded',String(drawer))
+ $('#tasks-toggle').setAttribute('aria-label',`Open tasks (${jobs.length})`)
+ $('#tasks-toggle').innerHTML=`${icon('task')}<span class="small-hide">Open tasks</span>${jobs.length}`
+ const count=`<span class="count">${jobs.length}</span>`
+ const task=t?.kind==='task',log=task&&state.tab==='events'
+ const key=t?[t.id,state.tab,state.event].join('/'):('list/'+state.channel)
+ const fresh=panel.dataset.key!==key
+ if(fresh){
+  if($('.watch-list'))listScroll=$('.watch-list').scrollTop
+  panel.dataset.key=key
+  if(!t){
+   panel.innerHTML=`<div class="ins-top between"><h2 class="with"><span class="purple">${icon('task')}</span>Open tasks ${count}</h2>
+    <div class="with"><span class="small muted">${state.channel==='all'?'All channels':'#'+state.channel}</span>${closeButton()}</div></div>
+    <div class="ins-body watch-list"></div>`
+  }else{
+   panel.innerHTML=`<div class="ins-top between">
+    <button class="click with" data-action="back">${icon('back')}Open tasks ${count}</button>
+    <span class="with"><span class="dim small">${task?t.id:'#'+t.ch}</span>${closeButton()}</span></div>
+    ${task?`<div class="inspect-heading">${taskHeading(t)}</div><div class="tabs subtabs">${[['overview','Overview'],['events','Events'],['history','Session']].map(([v,l])=>`<button class="tab ${state.tab===v?'on':''}" data-tab="${v}" aria-pressed="${state.tab===v}">${l}${v==='events'?'<span id="log-count"></span>':''}</button>`).join('')}</div>`:''}
+    <div class="ins-body ${log?'log':''}" tabindex="0"></div>
+    ${log?`<div class="log-foot between"><span class="muted" title="Only the order of these events was recorded">No event timestamps</span><button class="click" data-action="latest" id="jump" hidden>↓ Latest</button><span class="muted" id="log-end"></span></div>`:''}`
+  }
+ }
+ $('.ins-top .count').textContent=jobs.length
+ const body=$('.ins-body')
+ if(!t){watchList(body,jobs);if(fresh)body.scrollTop=listScroll;return}
+ if(!task){if(fresh)body.innerHTML=eventSummary(t);return}
+ if(!fresh)$('.inspect-heading .between').innerHTML=badge(t.state)+taskMeta(t)
+ $('#log-count').textContent=logOf(t).length
+ if(log){
+  if(fresh){
+   body.addEventListener('scroll',latest)
+   body.addEventListener('toggle',latest,true)
+  }
+  $('#log-end').textContent=t.state==='running'?(state.run?'Following':'Paused'):mark[t.state][2]
+  renderLog(body,t)
+ }else{
+  const html=state.tab==='history'?history(t):overview(t)
+  if(body.renderedHtml===html)return
+  body.renderedHtml=html
+  const expanded=[...body.querySelectorAll('details')].map(d=>d.open)
+  body.innerHTML=html
+  body.querySelectorAll('details').forEach((d,i)=>d.open=!!expanded[i])
+ }
+}
+
+
+function playLabel(){
+ const label=state.run?'Pause':state.step===lastStep?'Replay':'Resume'
+ $('#play').innerHTML=icon(state.run?'pause':'play')+`<span class="small-hide">${label}</span>`
+ $('#play').setAttribute('aria-label',label+' sample replay')
+ $('#play').title=label+' sample replay'
+}
+function draw(){nav();modes();rows();inspect();playLabel()}
+function focusRow(){
+ const cont=$('#rows'),el=cont.querySelector('.sel')
+ if(!el)return
+ const parent=cont.getBoundingClientRect(),box=el.getBoundingClientRect()
+ if(box.top<parent.top+33||box.bottom>parent.bottom)cont.scrollTop+=box.top-parent.top-Math.max(38,(parent.height-box.height)*.38)
+}
+function reset(view){
+ state.view=view;state.mode=view==='activity'?'summary':'all';state.project=null
+ state.id=null;state.tab='overview';state.event=null;state.drawer=false
+ $('#q').value='';$('#rows').scrollTop=0
+}
+function stop(){clearInterval(timer);state.run=false}
+function refresh(){
+ const feed=$('#rows'),follow=state.view==='activity'&&atEnd(feed)
+ const top=feed.getBoundingClientRect().top+34
+ const anchor=[...feed.querySelectorAll('[data-pick],[data-project]')].find(r=>r.getBoundingClientRect().bottom>top)
+ const offset=anchor?.getBoundingClientRect().top
+ const findRow=el=>el?.dataset.pick?`[data-pick="${el.dataset.pick}"]`+(el.dataset.index===undefined?'':`[data-index="${el.dataset.index}"]`):el?.dataset.project?`[data-project="${el.dataset.project}"]`:null
+ const prior=findRow(anchor),focus=feed.contains(document.activeElement)&&findRow(document.activeElement)
+ rows()
+ if(follow)feed.scrollTop=feed.scrollHeight
+ else if(prior&&feed.querySelector(prior))feed.scrollTop+=feed.querySelector(prior).getBoundingClientRect().top-offset
+ if(focus)feed.querySelector(focus)?.focus({preventScroll:true})
+ inspect();playLabel()
+}
+function replay(){
+ if(state.run){stop();playLabel();inspect();return}
+ if(state.step===lastStep){
+  state.step=0;state.event=null;replayEnded=null
+  if(!current().some(t=>t.id===state.id))state.id=null
+ }
+ state.run=true
+ refresh()
+ timer=setInterval(()=>{
+  if(++state.step===lastStep){stop();replayEnded=Date.now()}
+  refresh()
+ },3400)
+}
+function hideMenu(){$('#side').classList.remove('shown');$('.screen').hidden=true}
+function highlight(){
+ for(const btn of document.querySelectorAll('#rows [data-pick]')){
+  const active=btn.dataset.pick===state.id&&(btn.dataset.index===undefined||Number(btn.dataset.index)===(state.event??-1))
+  btn.classList.toggle('sel',active)
+  if(btn.hasAttribute('aria-pressed'))btn.setAttribute('aria-pressed',String(active))
+ }
+}
+function select(id,index=null,source='feed'){
+ const t=current().find(t=>t.id===id)
+ if(!t)return
+ state.id=id;state.tab=index!==null||open(t)?'events':'overview';state.event=index;state.drawer=small()
+ highlight();inspect()
+ if(small()||source!=='feed')$('#inspector button').focus({preventScroll:true})
+}
+function back(close=false){
+ const old=state.id
+ state.id=null;state.event=null;state.drawer=small()&&!close
+ highlight();inspect()
+ const target=small()&&close?$('#tasks-toggle'):$(`[data-watch="${old}"]`)||$('#rows [data-pick="'+old+'"]')||$('.watch')||$('#rows')
+ target.focus({preventScroll:true})
+}
+document.addEventListener('click',e=>{
+ const button=e.target.closest('button,[data-action]')
+ if(!button||window.getSelection().toString())return
+ const d=button.dataset,action=d.action
+ if(action==='menu'){$('#side').classList.add('shown');$('.screen').hidden=false;return}
+ hideMenu()
+ if(action==='dismiss')return
+ if(action==='theme'){document.documentElement.classList.toggle('light');nav();return}
+ if(action==='play'){replay();return}
+ if(action==='tasks'){state.drawer=true;inspect();$('#inspector button')?.focus({preventScroll:true});return}
+ if(action==='back'||action==='close'){back(action==='close');return}
+ if(action==='latest'){const log=$('.log');log.scrollTop=log.scrollHeight;log.focus({preventScroll:true});latest();return}
+ if(d.pick){select(d.pick,Number(d.index)>=0?Number(d.index):null);return}
+ if(d.watch){select(d.watch,null,'watch');return}
+ if(d.locate){select(d.locate,null,'detail');return}
+ if(d.tab){state.tab=d.tab;state.event=null;highlight();inspect();$(`.subtabs [data-tab="${d.tab}"]`).focus({preventScroll:true});return}
+ if(action==='clear'){reset(state.view);state.channel='all'}
+ if(d.view)reset(d.view)
+ if(d.mode){state.mode=d.mode;state.event=null;state.id=null;$('#rows').scrollTop=0}
+ if(d.ch){state.channel=d.ch;reset(state.view)}
+ if(d.project){reset('tasks');state.channel='all';state.project=d.project}
+ draw()
+})
+$('#q').addEventListener('input',()=>{state.id=null;state.event=null;rows();inspect();$('#rows').scrollTop=0})
+document.addEventListener('keydown',e=>{
+ if(e.altKey||e.ctrlKey||e.metaKey)return
+ if(e.key==='Escape'){
+  e.preventDefault()
+  if($('#side').classList.contains('shown'))hideMenu()
+  else if(state.id)back()
+  else if(state.drawer)back(true)
+  else if($('#q').value){$('#q').value='';rows()}
+  else if(state.project){reset('sessions');draw()}
+  else $('#q').blur()
+  return
+ }
+ if(e.target.id==='q'||state.drawer)return
+ if(e.key==='/'){e.preventDefault();$('#q').focus();return}
+ if(!['ArrowUp','ArrowDown'].includes(e.key)||e.target.closest('#inspector'))return
+ const r=[...document.querySelectorAll('#rows [data-pick]')]
+ if(!r.length)return
+ e.preventDefault()
+ const n=r.findIndex(b=>b.classList.contains('sel'))
+ const next=n===-1?0:Math.min(r.length-1,Math.max(0,n+(e.key==='ArrowUp'?-1:1)))
+ r[next].focus({preventScroll:true});r[next].click();focusRow()
+})
+compact.addEventListener('change',()=>{state.drawer=small()&&!!state.id;inspect()})
+window.addEventListener('resize',latest)
+draw()
+$('#rows').scrollTop=$('#rows').scrollHeight
+if(!matchMedia('(prefers-reduced-motion:reduce)').matches)replay()
+
+</script>
+</body></html>

@@ -1,124 +1,84 @@
-"""Brain feed authentication using HMAC-signed tokens.
-
-This module provides token-based authentication for the Brain feed dashboard.
-Users authenticate with an access code and receive a long-lived HMAC-signed
-token for WebSocket connections.
-
-Security Model:
-    1. User enters access code on the dashboard
-    2. Code is verified against BRAIN_ACCESS_CODE
-    3. If valid, server returns signed token with 30-day expiry
-    4. Token is stored in browser localStorage
-    5. Token is sent as query parameter on WebSocket connections
-
-Token Format:
-    {expiry_timestamp}:{hmac_signature}
-    Example: "1735689600:a1b2c3d4e5f67890"
-
-Environment Variables:
-    BRAIN_ACCESS_CODE: The access code users must enter
-    BRAIN_SECRET: Secret key for HMAC signing (keep secure!)
-"""
-
+"""Single-process Brain sessions. Restarting the web service signs everyone out."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import os
+import secrets
 import time
+from collections import deque
+from dataclasses import dataclass, field
 
-# =============================================================================
-# Configuration
-# =============================================================================
-
-BRAIN_ACCESS_CODE: str = os.environ.get("BRAIN_ACCESS_CODE", "")
-"""Access code required to authenticate with the brain feed."""
-
-BRAIN_SECRET: str = os.environ.get("BRAIN_SECRET", "")
-"""Secret key for HMAC token signing. Keep this secure!"""
-
-TOKEN_LIFETIME: int = 60 * 60 * 24 * 30
-"""Token validity period in seconds (30 days)."""
-
-
-# =============================================================================
-# Authentication Functions
-# =============================================================================
+BRAIN_ACCESS_CODE = os.getenv("BRAIN_ACCESS_CODE", "")
+HOST = "brain.wendy.monster"
+ORIGIN = "https://" + HOST
+COOKIE = "__Host-wendy-brain"
+SECURE = True
+LIFETIME = 24 * 60 * 60
+MAX_SESSIONS = 128
 
 
 def is_configured() -> bool:
-    """Check if brain authentication is properly configured.
-
-    Returns:
-        True if both BRAIN_ACCESS_CODE and BRAIN_SECRET are set.
-    """
-    return bool(BRAIN_ACCESS_CODE and BRAIN_SECRET)
+    return bool(BRAIN_ACCESS_CODE.strip())
 
 
 def verify_code(code: str) -> bool:
-    """Verify the user-provided access code.
-
-    Uses constant-time comparison to prevent timing attacks.
-
-    Args:
-        code: The access code provided by the user.
-
-    Returns:
-        True if code matches BRAIN_ACCESS_CODE.
-    """
-    if not BRAIN_ACCESS_CODE:
-        return False
-    return hmac.compare_digest(code, BRAIN_ACCESS_CODE)
+    return is_configured() and hmac.compare_digest(code.encode(), BRAIN_ACCESS_CODE.encode())
 
 
-def generate_token() -> str:
-    """Generate a signed authentication token.
-
-    Creates a token containing an expiry timestamp and HMAC signature.
-    Token format: "{expiry_timestamp}:{hmac_signature}"
-
-    Returns:
-        Signed token string valid for TOKEN_LIFETIME seconds.
-    """
-    expires = int(time.time()) + TOKEN_LIFETIME
-    payload = f"brain:{expires}"
-    signature = hmac.new(
-        BRAIN_SECRET.encode(),
-        payload.encode(),
-        hashlib.sha256
-    ).hexdigest()[:16]
-    return f"{expires}:{signature}"
+@dataclass
+class Session:
+    expires: float
+    revoked: asyncio.Event = field(default_factory=asyncio.Event)
 
 
-def verify_token(token: str) -> bool:
-    """Verify a token's signature and check expiry.
+_sessions: dict[bytes, Session] = {}
+_failures: deque[tuple[float, str]] = deque()
 
-    Uses constant-time comparison for the signature check.
 
-    Args:
-        token: Token string in format "{expiry}:{signature}".
+def retry_after(client: str) -> int:
+    """Sliding one-minute limits per client and across the whole service."""
+    now = time.monotonic()
+    while _failures and now - _failures[0][0] >= 60:
+        _failures.popleft()
+    recent = [ts for ts, peer in _failures if peer == client]
+    if len(recent) >= 5:
+        return max(1, int(61 - (now - recent[0])))
+    if len(_failures) >= 50:
+        return max(1, int(61 - (now - _failures[0][0])))
+    return 0
 
-    Returns:
-        True if token is valid and not expired.
-    """
-    if not BRAIN_SECRET:
-        return False
-    try:
-        expires_str, signature = token.split(":", 1)
-        expires = int(expires_str)
 
-        # Check expiry
-        if time.time() > expires:
-            return False
+def failed(client: str):
+    _failures.append((time.monotonic(), client))
 
-        # Check signature using constant-time comparison
-        payload = f"brain:{expires}"
-        expected = hmac.new(
-            BRAIN_SECRET.encode(),
-            payload.encode(),
-            hashlib.sha256
-        ).hexdigest()[:16]
 
-        return hmac.compare_digest(signature, expected)
-    except (ValueError, AttributeError):
-        return False
+def _key(value: str) -> bytes:
+    return hashlib.sha256(value.encode()).digest()
+
+
+def revoke(value: str):
+    session = _sessions.pop(_key(value), None)
+    if session:
+        session.revoked.set()
+
+
+def issue() -> str:
+    now = time.monotonic()
+    for key, session in tuple(_sessions.items()):
+        if session.expires <= now or len(_sessions) >= MAX_SESSIONS:
+            _sessions.pop(key).revoked.set()
+    value = secrets.token_urlsafe(32)
+    _sessions[_key(value)] = Session(now + LIFETIME)
+    return value
+
+
+def resolve(value: str) -> Session | None:
+    if not value or not is_configured():
+        return None
+    session = _sessions.get(_key(value))
+    if session and time.monotonic() >= session.expires:
+        revoke(value)
+        return None
+    return session

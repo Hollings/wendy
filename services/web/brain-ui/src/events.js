@@ -305,7 +305,7 @@ export function parseFrame(raw, key) {
   if (event.type === 'stream_event') return []
 
   const base = (i) => ({ id: `${key}-${i}`, ts: toMs(ts), channel_id, bead_id, session_id: event.session_id || null, attempt_id: raw.attempt_id || null, timestampEstimated: !!raw.timestamp_estimated,
-    model: event.message?.model || event.model || null, parentToolUseId: event.parent_tool_use_id || null, sourceFrame: raw })
+    model: event.message?.model || event.model || null, remote: event.remote || null, parentToolUseId: event.parent_tool_use_id || null, sourceFrame: raw })
 
   switch (event.type) {
     case 'assistant': return parseAssistant(event, base)
@@ -316,7 +316,7 @@ export function parseFrame(raw, key) {
       const info = event.rate_limit_info ?? {}
       // Fires on every request, and "allowed" is the null case -- only a
       // limit that is actually biting (or overage burn) is worth a row.
-      if (info.status === 'allowed' && !info.isUsingOverage) return []
+      if (['allowed', 'allowed_warning'].includes(info.status) && !info.isUsingOverage) return []
       return [{
         ...base(0),
         kind: 'rate_limit',

@@ -1,0 +1,8 @@
+# Replace <docker-host-ip> with the Docker host's VPN address before applying
+# (see config/docs/infrastructure.md). The real address stays out of the repo.
+brain.wendy.monster {
+    import security_headers
+    reverse_proxy <docker-host-ip>:8910 {
+        header_up X-Wendy-Client {remote_host}
+    }
+}

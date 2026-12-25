@@ -661,6 +661,7 @@ def _read_beads_list() -> list[dict]:
             "updated": d.get("updated", d.get("updated_at", d.get("created"))),
             "phase": d.get("phase"),
             "model": d.get("model"),
+            "remote": d.get("remote"),
             "_channel": d.get("_channel"),
             "close_reason": d.get("close_reason", ""),
             "priority": d.get("priority", 2),

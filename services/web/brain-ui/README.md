@@ -2,7 +2,46 @@
 
 A compact technical console for Wendy’s live execution logs and background tasks.
 
-## What the old viewer did
+## Task board
+
+The default view combines the live Brain stream with the authenticated,
+read-only `/api/brain/board` index. Keep `?classic` available during rollout.
+Use Summary to follow messages and task outcomes, All events for individual
+operations, and Issues for failures and requests for input. Tasks lists all
+requests. Sessions groups work by project ID. Unlinked work stays in Tasks.
+
+Wakes shows the next deadlines and unhandled reminders in Active. History
+shows all pending reminders and the latest 100 handled ones across enabled
+channels, newest first. Select a row to see its message (up to 4,000
+characters), local time, and other occurrences with the same channel and name.
+Handled means Wendy acknowledged the reminder in a successful turn. Recovered
+means an earlier turn failed. Neither status guarantees a Discord post.
+History uses the scheduler's retained notifications. It cannot reconstruct
+cancelled schedules, replacements, or missed ticks coalesced into one reminder.
+The viewer never modifies schedules.
+
+The right sidebar keeps ongoing work separate from the last hour of finishes.
+It uses server time and the recorded end of the latest attempt. Selecting a
+finished row opens Request → Activity → Output. Click the event count for the
+log, or expand Run details to see checks and timing. Only task reports that
+include nonnegative added and removed counts in `diff` show a line delta.
+
+`task_board.py` reads SQLite in read-only mode. Configure recent incoming
+messages and wakes using a server-only `board_channels.json` beside that module.
+Map each enabled Discord channel ID to an array of ignored author IDs as
+strings. Refresh this file when channel membership or ignore lists change.
+Absent configuration disables this feature. The index uses up to 50 recent
+inbox rows per enabled channel within 24 hours, bounded by the read cursor.
+Commands, opt-outs, webhooks, bot messages and ignored authors are omitted.
+Keep this configuration and all task data outside the static bundle.
+
+Log pages are scoped to a task key and its attempt ID. The default tail is
+256 KiB. Earlier pages use byte cursors. A ≥ count denotes a lower bound for
+long logs. Large partial records and missing files may limit recovered history.
+The index omits worker memory, private context and log paths. Login, logout,
+origin restrictions and the read-only WebSocket are shared by both views.
+
+## Classic viewer
 
 The old React client authenticated with an access code, subscribed to the brain
 WebSocket, decoded Claude events, paired tool calls with results, displayed
@@ -49,12 +88,35 @@ follow scrolling, and the task sidebar only filtered already-received events.
   labeled as saved log entries rather than invented exact times.
 - Reconnects preserve the existing buffer and deduplicate UUIDs. Status polling
   retains last-known data on errors. Expired authentication returns to sign-in.
-- New sign-ins retain only the expiring token, not the access code. Existing
-  stored codes can be exchanged once for compatibility, then removed.
+- Production sessions use a host-only, Secure, HttpOnly cookie. A sign-out
+  revokes the session and disconnects its open live feeds.
 - Responsive channel navigation, mobile detail reading, keyboard controls,
   light/dark appearances, and explicit empty/loading/error states.
 
 This remains a read-only viewer. It does not start tasks or send Discord messages.
+
+## Production
+
+Open https://brain.wendy.monster/ directly. The public homepage, deployed
+sites and games stay at https://wendy.monster/. The server routes by Host
+before applying the public app's CORS rules. Keep the original Host when
+proxying. Fill in the Docker host address in `deploy/brain.wendy.monster.caddy`
+and apply it through ctrl, with a DNS
+record for the same proxy as the apex. The proxy sets the client address
+used for login throttling. Keep request URLs and cookies out of access logs.
+
+Set `BRAIN_ACCESS_CODE` in the web service secret store. Missing or blank
+values disable sign-in. Run a single web process. Session hashes and login
+failure counters are in memory. Sessions expire after 24 hours or on restart.
+Old signed tokens and `BRAIN_SECRET` are no longer used. To revoke all
+sessions, restart the web service. To rotate the passphrase, update the secret
+and recreate the web service.
+
+Deploy the matching UI and Python service together. The production Compose
+mount at `/srv/wendy-v3/brain-ui` overrides the UI in the image. Publish the
+built index and assets in a fresh directory under `brain-ui-releases`, update
+the symlink atomically, then recreate only `web`. Check both domains, login,
+the live feed and logout before retiring the previous release.
 
 ## Development
 

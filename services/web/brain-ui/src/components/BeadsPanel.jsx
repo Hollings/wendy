@@ -14,7 +14,7 @@ export default function BeadsPanel({ beads, events, onSelect, filter, onFilter }
         return <tr key={task.key || task.id}>
           <td><button className="task-link" onClick={() => onSelect(task.id)} aria-label={'Open task ' + task.id}>{task.id}<Icon name="ArrowRight" size={12} /></button></td>
           <td><span className={'phase-text phase-' + taskPhase(task)}>{taskPhase(task)}</span></td>
-          <td><span>{task.model ? shortModel(task.model) : '—'}</span><span className="table-secondary">{task._channel ? '#' + task._channel : '—'}</span></td>
+          <td><span>{task.model ? shortModel(task.model) : '—'}</span><span className="table-secondary">{task._channel ? '#' + task._channel : '—'}{task.remote && ' · SSH ' + task.remote}</span></td>
           <td className="task-description"><button onClick={() => onSelect(task.id)}>{task.title || task.id}</button><p title={task.close_reason || (latest ? eventText(latest) : '')}>{task.close_reason || (latest ? eventText(latest) : 'No events in live buffer; open to load saved log.')}</p></td>
           <td className="table-time">{latest ? latest.timestampEstimated ? 'saved log' : agoShort(latest.ts) + ' ago' : '—'}</td>
         </tr>

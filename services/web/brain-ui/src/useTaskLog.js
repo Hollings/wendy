@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { clearAuth, fetchBrain } from './auth'
+import { fetchBrain } from './auth'
 import { appendEvents, frameKey, parseFrame } from './events'
 const EMPTY = { taskId: null, events: [], error: '', loading: false, truncated: false }
 export function useTaskLog(taskId, onAuthError) {
@@ -40,7 +40,7 @@ export function useTaskLog(taskId, onAuthError) {
         setState({ taskId, events, error: '', loading: false, truncated })
       } catch (error) {
         if (stopped) return
-        if (error.status === 401) { clearAuth(); authError.current?.(); return }
+        if (error.status === 401) { authError.current?.(); return }
         setState(previous => ({ ...previous, error: error.message, loading: false }))
       }
       if (!stopped) timer = setTimeout(poll, 4000)

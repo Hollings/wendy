@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useBrainStore } from '../useBrainStore'
 import { useTaskLog } from '../useTaskLog'
 import { buildTimeline, filterTimeline, isRunning, mergeHistory, needsAttention, taskPhase } from '../timeline'
-import { clearAuth } from '../auth'
+import { signOut } from '../auth'
 import { agoShort, shortModel } from '../events'
 import TopBar from './TopBar'
 import SessionsPanel from './SessionsPanel'
@@ -12,11 +12,19 @@ import Inspector from './Inspector'
 import Icon from './Icon'
 
 export default function Dashboard({ onLogout }) {
+  const [logoutError, setLogoutError] = useState(false)
   const store = useBrainStore({ onAuthError: onLogout })
-  return <DashboardView store={store} onLogout={onLogout} />
+  async function logout() {
+    try { await signOut(); onLogout() }
+    catch { setLogoutError(true) }
+  }
+  return <>
+    {logoutError && <div role="alert">Sign out failed. Please try again.</div>}
+    <DashboardView store={store} onLogout={onLogout} onSignOut={logout} />
+  </>
 }
 
-export function DashboardView({ store, onLogout, demo = false }) {
+export function DashboardView({ store, onLogout, onSignOut, demo = false }) {
   const [view, setView] = useState('activity')
   const [taskFilter, setTaskFilter] = useState('all')
   const [source, setSource] = useState('all')
@@ -75,7 +83,7 @@ export function DashboardView({ store, onLogout, demo = false }) {
         </nav>
         <div className="nav-footer">
           <button className="text-button" onClick={() => setTheme(value => value === 'light' ? 'dark' : 'light')}><Icon name="Theme" size={13} />{theme === 'light' ? 'Dark' : 'Light'}</button>
-          {!demo && <button className="text-button" onClick={() => { clearAuth(); onLogout?.() }}>Sign out</button>}
+          {!demo && <button className="text-button" onClick={onSignOut}>Sign out</button>}
         </div>
       </aside>
       {mobileNav && <button className="nav-scrim" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
@@ -91,6 +99,7 @@ export function DashboardView({ store, onLogout, demo = false }) {
                   <div className="timeline-heading"><h1>{sourceName}</h1>{task && <span className="scope-title" title={task.title}>{task.title}</span>}{source !== 'all' && <button className="text-button" onClick={() => chooseSource('all')}>Clear scope ×</button>}<span className="scope-label">EVENT LOG</span></div>
                   {taskId && <div className="task-context">
                     <div className="task-context-meta"><span className={'phase-text phase-' + taskPhase(task || {})}>{taskPhase(task || {})}</span>{task?.model && <span>model: {shortModel(task.model)}</span>}{task?._channel && <span>queue: #{task._channel}</span>}</div>
+                    {task?.remote && <p>SSH workspace · {task.remote}</p>}
                     {task?.close_reason && <p>{task.close_reason}</p>}
                     {history.error && <p role="status" className="error-text">{history.error}</p>}
                     {history.loading && <p className="muted" role="status">Loading task log…</p>}

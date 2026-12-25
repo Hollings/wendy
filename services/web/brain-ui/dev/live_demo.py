@@ -24,6 +24,7 @@ from pathlib import Path
 
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 UI_DIR = Path(__file__).resolve().parents[1]
@@ -163,7 +164,7 @@ def create_app(reader, initial, ui_port=5174):
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 
     async def require_auth(request: Request):
-        if not secrets.compare_digest(request.headers.get("authorization", ""), "Bearer " + token):
+        if not secrets.compare_digest(request.cookies.get("wendy_demo", ""), token):
             raise HTTPException(401, "Local demo authentication required")
 
     @app.post("/api/brain/auth")
@@ -173,7 +174,26 @@ def create_app(reader, initial, ui_port=5174):
         data = await request.json()
         if data.get("code") != "live":
             raise HTTPException(401, "Use the local demo access code: live")
-        return {"token": token}
+        response = JSONResponse({"authenticated": True})
+        response.set_cookie("wendy_demo", token, httponly=True, samesite="strict")
+        return response
+
+    @app.get("/api/brain/session", dependencies=[Depends(require_auth)])
+    async def session_status():
+        return {"authenticated": True}
+
+    @app.post("/api/brain/logout")
+    async def logout(request: Request):
+        nonlocal token
+        if request.headers.get("origin") and request.headers["origin"] not in origins:
+            raise HTTPException(403, "Local demo origin required")
+        await require_auth(request)
+        token = secrets.token_urlsafe(32)
+        for client in list(clients):
+            await client.close(4001)
+        response = JSONResponse({"authenticated": False})
+        response.delete_cookie("wendy_demo")
+        return response
 
     @app.get("/api/brain/channels", dependencies=[Depends(require_auth)])
     async def channels():
@@ -201,7 +221,7 @@ def create_app(reader, initial, ui_port=5174):
     @app.websocket("/ws/brain")
     async def stream(socket: WebSocket):
         await socket.accept()
-        if not secrets.compare_digest(socket.query_params.get("token", ""), token):
+        if not secrets.compare_digest(socket.cookies.get("wendy_demo", ""), token):
             await socket.close(4001)
             return
         if socket.headers.get("origin") and socket.headers["origin"] not in origins:

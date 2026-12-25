@@ -1,28 +1,23 @@
 import { useState, useEffect } from 'react'
 import AuthScreen from './components/AuthScreen'
 import Dashboard from './components/Dashboard'
-import { getToken, getPassphrase, tryReauth } from './auth'
+import Board from './components/Board'
+import { fetchBrain } from './auth'
 
 export default function App() {
-  const [authed, setAuthed] = useState(false)
-  const [checking, setChecking] = useState(true)
-
+  const [authed, setAuthed] = useState(null)
   useEffect(() => {
-    async function check() {
-      if (getToken()) {
-        setAuthed(true)
-      } else if (getPassphrase()) {
-        const ok = await tryReauth()
-        if (ok) setAuthed(true)
-      }
-      setChecking(false)
-    }
+    const check = () => fetchBrain('/api/brain/session').then(() => setAuthed(true), () => setAuthed(false))
+    const restore = event => { if (event.persisted) { setAuthed(null); check() } }
     check()
+    window.addEventListener('pageshow', restore)
+    return () => window.removeEventListener('pageshow', restore)
   }, [])
 
-  if (checking) return <div className="app-loading" role="status">Opening Wendy’s brain…</div>
-
+  if (authed === null) return <div className="app-loading" role="status">Opening Wendy’s brain…</div>
   return authed
-    ? <Dashboard onLogout={() => setAuthed(false)} />
+    ? new URLSearchParams(location.search).has('classic')
+      ? <Dashboard onLogout={() => setAuthed(false)} />
+      : <Board onLogout={() => setAuthed(false)} />
     : <AuthScreen onAuth={() => setAuthed(true)} />
 }

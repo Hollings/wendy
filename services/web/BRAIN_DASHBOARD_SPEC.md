@@ -6,14 +6,20 @@ The viewer now uses a flat timeline and explicit detail inspector. The task
 endpoints preserve `phase`, `model`, `_channel`, and `close_reason`; log reads
 accept `log_id` and return bounded chunks with rotation-aware offsets.
 
-The Brain dashboard is a real-time, single-page observability surface for Wendy's Claude Code sessions: it streams every stream-json event Claude emits (thoughts, tool calls, tool results, session results) from every channel and every beads background agent, and overlays live status about the bot (context usage, costs, active channels, bead/task state, weekly API quota). It is authenticated with a shared access code, served at `/` off the `wendy-web` service on port 8910, and built as a React SPA that holds one WebSocket open to `/ws/brain` plus periodic REST polls for slower-moving state.
+Wendy Brain runs at `https://brain.wendy.monster/`. It shows model events,
+tool calls, background task logs and channel statistics. The browser uses a
+single WebSocket plus periodic REST polls. Public sites, games and the minimal
+homepage remain at `https://wendy.monster/`.
 
 ---
 
 ## Service layout
 
-- **Backend**: `services/web/main.py` (FastAPI) + `services/web/brain.py` (stream watcher, stats, subagents, beads) + `services/web/auth.py` (HMAC token auth).
-- **Frontend** (current impl, for reference only — feel free to replace): `services/web/brain-ui/` Vite + React, built into `services/web/static/brain/`.
+- `services/web/main.py` runs the public app. Its outer middleware delegates
+  requests for the dashboard hostname to `dashboard.py`.
+- `services/web/brain.py` manages the stream watcher, stats and background tasks.
+  `services/web/auth.py` manages sessions and sign-in limits.
+- `services/web/brain-ui/` builds the React client into `services/web/static/brain/`.
 - **Data sources** the backend reads from (all inside the container, mounted from the `wendy_data` volume):
   - `/data/wendy/stream.jsonl` — append-only stream of every event Claude CLI emits across all channels. Main firehose. Periodically truncated by the bot to ~5000 lines.
   - `/data/wendy/shared/wendy.db` — SQLite. Tables used: `channel_sessions` (session id, token counts, message count), `thread_registry` (thread display names), `message_history` (for counts), `notifications`.
@@ -25,43 +31,36 @@ The Brain dashboard is a real-time, single-page observability surface for Wendy'
 
 ## Authentication
 
-Shared-code + long-lived HMAC token, used for both REST and WS.
+Use the production origin for all API calls and WebSocket connections. The
+server rejects requests from the public homepage, including same-site requests
+from games or other subdomains. Keep the browser's default cookie handling.
 
-- **Server config**: requires env vars `BRAIN_ACCESS_CODE` (the shared code users type) and `BRAIN_SECRET` (HMAC signing key). If either is missing, the dashboard refuses to serve.
-- **Token format**: `"{unix_expiry}:{hex_sig}"` where `sig = hmac_sha256(BRAIN_SECRET, f"brain:{expiry}")[:16]`. 30-day lifetime.
-- **Client storage**: new sign-ins store only `brain_token`. A code saved by the old viewer may be used once for migration, then removed. Expired tokens return to sign-in when no legacy code is available.
-- **REST auth**: `Authorization: Bearer <token>` header, OR `?token=<token>` query string. `401` on failure, `503` if the server is not configured.
-- **WS auth**: token is passed as `?token=<token>` query string on the connect URL. Server calls `accept()` then `close(4001)` if invalid.
-
-### `POST /api/brain/auth`
-
-Exchange the shared code for a token.
-
-```http
-POST /api/brain/auth
-Content-Type: application/json
-
-{ "code": "hunter2" }
-```
-
-Response `200`:
-
-```json
-{ "token": "1735689600:a1b2c3d4e5f67890" }
-```
-
-Errors: `401` invalid code, `503` server not configured.
+- `POST /api/brain/auth` accepts a JSON body with a string `code` and requires
+  the exact dashboard Origin. The body limit is 2 KiB. The passphrase comes
+  from `BRAIN_ACCESS_CODE`. A missing or blank value disables login.
+- A successful login returns `{"authenticated": true}` and sets a host-only
+  `__Host-wendy-brain` cookie with Secure, HttpOnly and SameSite=Strict.
+  Server-side session hashes expire after 24 hours or a process restart.
+  Keep the service at one worker. Up to 128 sessions can coexist.
+- The server limits failed logins to five per client and 50 total in a rolling
+  minute. A throttled client receives HTTP 429 with a Retry-After header.
+- `GET /api/brain/session` returns the signed-in status or HTTP 401.
+  `POST /api/brain/logout` revokes the session, clears the cookie and
+  disconnects open streams for the session.
+- Keep credentials out of URLs and browser storage. Old signed tokens are
+  invalid. The public homepage removes legacy keys from its own origin.
 
 ---
 
-## WebSocket: `GET /ws/brain?token=…`
+## WebSocket `GET /ws/brain`
 
-Single long-lived WS per client. This is the firehose — everything real-time arrives here. All messages are JSON text frames.
+All messages are JSON text frames.
 
 ### Connection lifecycle
 
-1. Client opens `wss://host/ws/brain?token=...`.
-2. Server validates token. On failure: `accept()` then `close(4001, "Invalid or expired token")`.
+1. Open `wss://brain.wendy.monster/ws/brain` with the session cookie. The
+   server rejects a mismatched Origin or any query string before the upgrade.
+2. Invalid, revoked or expired sessions close with code 4001.
 3. Server enforces a global cap of `MAX_CLIENTS = 100`. Over the cap: `close(4002, "Server at capacity")`.
 4. On accept, server sends — in order:
    - One `channels_map` envelope.
@@ -154,7 +153,7 @@ Client must reply with text frame `pong` within 60s or the socket may be dropped
 | Code | Meaning | Recommended client behavior |
 |------|---------|------------------------------|
 | 1000 | Normal close | Don't reconnect |
-| 4001 | Invalid/expired token | Try silent re-auth with stored passphrase; on failure, show auth screen |
+| 4001 | Session ended | Return to sign-in |
 | 4002 | Server at capacity | Show "server full" state; backoff before retry |
 | 4003 / 1008 / 3000 | Other auth-ish errors | Same as 4001 |
 | Anything else | Transient | Reconnect after ~3s |
@@ -163,7 +162,8 @@ Client must reply with text frame `pong` within 60s or the socket may be dropped
 
 ## REST endpoints
 
-All require `Authorization: Bearer <token>`. All return JSON. Errors use FastAPI default `{"detail": "..."}` shape with appropriate status codes (`401`, `503`, `400`, `404`).
+The following GET routes require a valid session cookie and return JSON.
+Errors include a `detail` field.
 
 ### `GET /api/brain/stats`
 
@@ -320,7 +320,8 @@ The current layout is a two-column SPA:
   1. **Sessions**: one row per channel that has produced events this session, showing channel name (from `channels_map`), time since last activity, and a context-%% fill bar. Clicking toggles the channel on/off in the feed filter.
   2. **Beads**: card grid of active + recent-closed beads. Each card shows title, status, and the most recent event snippet seen for that bead on the WS. Clicking a card focuses the feed onto that bead's events.
 
-Auth flow: unauthenticated users see a passphrase prompt that POSTs to `/api/brain/auth`. The token and the passphrase itself are persisted to `localStorage` — the passphrase is used for silent re-auth when the WS closes with an auth-ish code.
+On load, check the current session and show the passphrase prompt when
+signed out. Discard viewer state when the session ends.
 
 ---
 
@@ -333,4 +334,6 @@ Auth flow: unauthenticated users see a passphrase prompt that POSTs to `/api/bra
 - **`channels_map` can change mid-session**: new threads spawn, folder names change. Refetch from REST when a new `channel_id` appears, plus a background poll.
 - **`MAX_CLIENTS = 100` is a hard cap**: clients get `close(4002)` above it. Not configurable at runtime.
 - **Brain assets are mounted at `/assets/...`** from `services/web/static/brain/assets/`. The SPA's `index.html` sits at `services/web/static/brain/index.html` and is served by `GET /`. Any rewrite either keeps those paths or updates `main.py` mounts.
-- **The dashboard shares a process and FastAPI app with sites, games, and webhooks** — it's not a standalone service. Auth, CORS, and startup (`brain.start_watcher()`) all live in `main.py`.
+- The two FastAPI apps share a web process. Only the public app has CORS
+  enabled. Keep the host router outside that middleware. The parent app
+  starts the shared stream watcher when the access code is configured.

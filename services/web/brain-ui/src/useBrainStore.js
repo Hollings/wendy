@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { clearAuth, fetchBrain, getToken, tryReauth } from './auth'
+import { fetchBrain } from './auth'
 import { appendEvents, frameKey, frameModel, frameUsage, parseFrame } from './events'
 const MAX_EVENTS = 1200
 const INITIAL = { events: [], channelsMap: {}, channelStats: {}, beads: [], wsStatus: 'connecting', viewers: null, syncError: '', received: 0 }
@@ -14,7 +14,7 @@ export function useBrainStore({ onAuthError }) {
     let batch = [], flushTimer = null
     const seen = seenRef.current
     const abort = new AbortController()
-    const failAuth = () => { if (!disposed) { clearAuth(); authError.current?.() } }
+    const failAuth = () => { if (!disposed) { authError.current?.() } }
     function flush() {
       flushTimer = null
       const frames = batch
@@ -58,10 +58,9 @@ export function useBrainStore({ onAuthError }) {
     }
     async function connect() {
       if (disposed) return
-      if (!getToken()) { failAuth(); return }
       setState(previous => ({ ...previous, wsStatus: 'connecting' }))
       const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-      const current = new WebSocket(protocol + '//' + location.host + '/ws/brain?token=' + encodeURIComponent(getToken()))
+      const current = new WebSocket(protocol + '//' + location.host + '/ws/brain')
       socket = current
       current.onopen = () => {
         if (disposed) { current.close(); return }
@@ -87,7 +86,7 @@ export function useBrainStore({ onAuthError }) {
         if (disposed) return
         flush()
         if ([4001, 4003, 1008, 3000].includes(code)) {
-          if (await tryReauth()) { if (!disposed) connect() } else failAuth()
+          failAuth()
           return
         }
         schedule(code === 4002 ? 'full' : 'disconnected')

@@ -20,15 +20,8 @@ Endpoints:
         WS   /game/{name}/ws          - WebSocket proxy to game container
         *    /game/{name}/{path:path} - HTTP proxy to game container
 
-    Brain feed:
-        GET  /                         - Dashboard
-        POST /api/brain/auth
-        WS   /ws/brain
-        GET  /api/brain/stats
-        GET  /api/brain/agents
-        GET  /api/brain/agents/{id}
-        GET  /api/brain/beads
-        GET  /api/brain/beads/{id}/log
+    Public homepage at / on wendy.monster.
+    Dashboard, APIs and live feed only on brain.wendy.monster (dashboard.py).
 
     Webhooks:
         POST /webhook/{token}
@@ -53,7 +46,9 @@ import subprocess
 import tarfile
 import time
 import uuid
+from functools import wraps
 from pathlib import Path
+from typing import Literal
 
 # Surface module INFO logs (brain watcher, etc.) in docker logs. Without this,
 # `_LOG = logging.getLogger(__name__)` in brain.py silently drops everything
@@ -65,26 +60,23 @@ logging.basicConfig(
 
 import auth  # noqa: E402
 import brain  # noqa: E402
+import dashboard  # noqa: E402
 import httpx  # noqa: E402
 from fastapi import (  # noqa: E402
-    Depends,
     FastAPI,
     File,
     Form,
     Header,
     HTTPException,
-    Query,
     Request,
     UploadFile,
     WebSocket,
 )
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response  # noqa: E402
-from fastapi.staticfiles import StaticFiles  # noqa: E402
-from pydantic import BaseModel  # noqa: E402
 from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
-app = FastAPI(title="Wendy Web", version="1.0.0")
+app = FastAPI(title="Wendy Web", version="1.0.0", openapi_url=None, docs_url=None, redoc_url=None)
 
 app.add_middleware(
     CORSMiddleware,
@@ -101,11 +93,7 @@ app.add_middleware(
 DEPLOY_TOKEN: str = os.environ.get("DEPLOY_TOKEN", "")
 STATIC_DIR: Path = Path(__file__).parent / "static"
 
-# Serve React brain-ui build assets (/assets/...) before any catch-all routes.
-# Must be registered after STATIC_DIR is defined.
-_brain_assets = STATIC_DIR / "brain" / "assets"
-if _brain_assets.is_dir():
-    app.mount("/assets", StaticFiles(directory=_brain_assets), name="brain-assets")
+app.add_middleware(dashboard.OriginRouter)
 
 # Sites
 SITES_DIR: Path = Path(os.environ.get("SITES_DIR", "/data/sites"))
@@ -166,7 +154,7 @@ def _verify_token(authorization: str | None, token: str) -> None:
 
 
 def _valid_name(name: str) -> bool:
-    return bool(name) and bool(SITE_NAME_RE.match(name))
+    return bool(name) and bool(SITE_NAME_RE.fullmatch(name))
 
 
 def _check_content_length(request: Request, limit: int, detail: str) -> None:
@@ -229,6 +217,8 @@ async def deploy_site(
             raise HTTPException(status_code=400, detail="Not a valid tarball")
 
         site_dir = SITES_DIR / name
+        if (SITES_DIR / ".archived" / name).exists():
+            raise HTTPException(409, "Restore the archived site before deploying")
         if site_dir.exists():
             shutil.rmtree(site_dir)
         site_dir.mkdir(parents=True)
@@ -250,7 +240,7 @@ async def list_sites(authorization: str | None = Header(None)) -> dict:
     _verify_token(authorization, DEPLOY_TOKEN)
     sites = [
         {"name": d.name, "url": f"{BASE_URL}/{d.name}/"}
-        for d in SITES_DIR.iterdir() if d.is_dir()
+        for d in SITES_DIR.iterdir() if d.is_dir() and _valid_name(d.name)
     ]
     return {"sites": sites}
 
@@ -258,6 +248,8 @@ async def list_sites(authorization: str | None = Header(None)) -> dict:
 @app.delete("/api/sites/{name}")
 async def delete_site(name: str, authorization: str | None = Header(None)) -> dict:
     _verify_token(authorization, DEPLOY_TOKEN)
+    if not _valid_name(name):
+        raise HTTPException(400, "Invalid site name")
     site_dir = SITES_DIR / name
     if not site_dir.exists():
         raise HTTPException(status_code=404, detail="Site not found")
@@ -270,14 +262,22 @@ async def delete_site(name: str, authorization: str | None = Header(None)) -> di
 # =============================================================================
 
 
-def _load_ports() -> dict[str, int]:
+def _load_registry() -> dict[str, int | dict[str, int]]:
     if PORTS_FILE.exists():
         return json.loads(PORTS_FILE.read_text())
     return {}
 
 
-def _save_ports(ports: dict[str, int]) -> None:
-    PORTS_FILE.write_text(json.dumps(ports, indent=2))
+def _load_ports(field: Literal["slot", "port"] = "slot") -> dict[str, int]:
+    # Legacy entries use the same number for both the slot and the host binding.
+    return {name: entry if isinstance(entry, int) else entry[field]
+            for name, entry in _load_registry().items()}
+
+
+def _save_ports(ports: dict[str, int | dict[str, int]]) -> None:
+    tmp = PORTS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(ports, indent=2))
+    tmp.replace(PORTS_FILE)
 
 
 async def _allocate_port(game_name: str) -> int:
@@ -288,15 +288,16 @@ async def _allocate_port(game_name: str) -> int:
         used = set(ports.values())
         for port in range(BASE_PORT, BASE_PORT + MAX_GAMES):
             if port not in used:
-                ports[game_name] = port
-                _save_ports(ports)
+                registry = _load_registry()
+                registry[game_name] = port
+                _save_ports(registry)
                 return port
     raise HTTPException(status_code=503, detail=f"No available ports (max {MAX_GAMES} games)")
 
 
 async def _release_port(game_name: str) -> None:
     async with _ports_lock:
-        ports = _load_ports()
+        ports = _load_registry()
         if game_name in ports:
             del ports[game_name]
             _save_ports(ports)
@@ -328,7 +329,56 @@ async def _is_running(game_name: str) -> bool:
     return bool(result.stdout.strip())
 
 
+async def _start_game(name: str, slot: int) -> int:
+    port = _load_ports("port")[name]
+    cname = _container_name(name)
+    host_game_dir = f"{HOST_GAMES_DIR}/{name}"
+    args = [
+        "run", "-d",
+        "--name", cname,
+        "--restart", "unless-stopped",
+        "--network", DOCKER_NETWORK,
+        "-p", f"0.0.0.0:{port}:8000",
+        "-v", f"{host_game_dir}:/app/game:ro",
+        "-v", f"{host_game_dir}/state.json:/data/state.json",
+        "-e", "PORT=8000",
+        "-e", "STATE_FILE=/data/state.json",
+        "--memory", "256m",
+        "--cpus", "0.5",
+        "wendy-games-runtime",
+    ]
+    attempt = await _docker(args, check=False)
+    if attempt.returncode == 0:
+        return port
+    error = attempt.stderr.lower()
+    if "port is already allocated" not in error and "address already in use" not in error:
+        raise HTTPException(500, f"Docker error: {attempt.stderr}")
+    # Docker creates a named container before it tries to bind the port.
+    await _docker(["rm", cname])
+    args[args.index("-p") + 1] = "0.0.0.0::8000"
+    await _docker(args)
+    binding = await _docker(["port", cname, "8000/tcp"])
+    port = int(binding.stdout.strip().splitlines()[0].rsplit(":", 1)[1])
+    registry = _load_registry()
+    registry[name] = {"slot": slot, "port": port}
+    _save_ports(registry)
+    return port
+
+
+# A game port, container and state file must change ownership together.
+_game_mutations = asyncio.Lock()
+
+
+def _serialize_game_change(handler):
+    @wraps(handler)
+    async def serialized(*args, **kwargs):
+        async with _game_mutations:
+            return await handler(*args, **kwargs)
+    return serialized
+
+
 @app.post("/api/games/deploy")
+@_serialize_game_change
 async def deploy_game(
     request: Request,
     name: str = Form(...),
@@ -344,6 +394,8 @@ async def deploy_game(
     if len(content) > 10 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Upload too large (max 10MB)")
 
+    if (GAMES_DIR / ".archived" / name).exists():
+        raise HTTPException(409, "Restore the archived game before deploying")
     game_dir = GAMES_DIR / name
     tmp_tar = Path(f"/tmp/game_{name}.tar.gz")
     try:
@@ -380,22 +432,8 @@ async def deploy_game(
         await _docker(["stop", cname], check=False)
         await _docker(["rm", cname], check=False)
 
-        host_game_dir = f"{HOST_GAMES_DIR}/{name}"
         try:
-            await _docker([
-                "run", "-d",
-                "--name", cname,
-                "--restart", "unless-stopped",
-                "--network", DOCKER_NETWORK,
-                "-p", f"0.0.0.0:{port}:8000",
-                "-v", f"{host_game_dir}:/app/game:ro",
-                "-v", f"{host_game_dir}/state.json:/data/state.json",
-                "-e", "PORT=8000",
-                "-e", "STATE_FILE=/data/state.json",
-                "--memory", "256m",
-                "--cpus", "0.5",
-                "wendy-games-runtime",
-            ])
+            port = await _start_game(name, port)
         except HTTPException:
             # Roll back what this request created so a failed deploy doesn't
             # leak a phantom port allocation or orphaned game dir. On a failed
@@ -421,7 +459,7 @@ async def deploy_game(
 @app.get("/api/games")
 async def list_games(authorization: str | None = Header(None)) -> dict:
     _verify_token(authorization, GAMES_TOKEN)
-    ports = _load_ports()
+    ports = _load_ports("port")
     games = []
     for n, p in ports.items():
         games.append({"name": n, "port": p, "url": f"{BASE_URL}/game/{n}/", "running": await _is_running(n)})
@@ -431,13 +469,14 @@ async def list_games(authorization: str | None = Header(None)) -> dict:
 @app.get("/api/games/{name}")
 async def get_game(name: str, authorization: str | None = Header(None)) -> dict:
     _verify_token(authorization, GAMES_TOKEN)
-    ports = _load_ports()
+    ports = _load_ports("port")
     if name not in ports:
         raise HTTPException(status_code=404, detail="Game not found")
     return {"name": name, "port": ports[name], "url": f"{BASE_URL}/game/{name}/", "running": await _is_running(name)}
 
 
 @app.post("/api/games/{name}/restart")
+@_serialize_game_change
 async def restart_game(name: str, authorization: str | None = Header(None)) -> dict:
     _verify_token(authorization, GAMES_TOKEN)
     if name not in _load_ports():
@@ -447,8 +486,11 @@ async def restart_game(name: str, authorization: str | None = Header(None)) -> d
 
 
 @app.delete("/api/games/{name}")
+@_serialize_game_change
 async def delete_game(name: str, authorization: str | None = Header(None)) -> dict:
     _verify_token(authorization, GAMES_TOKEN)
+    if not _valid_name(name) or (GAMES_DIR / ".archived" / name).exists():
+        raise HTTPException(409, "Cannot delete an archived game")
     ports = _load_ports()
     if name not in ports:
         raise HTTPException(status_code=404, detail="Game not found")
@@ -458,9 +500,82 @@ async def delete_game(name: str, authorization: str | None = Header(None)) -> di
     game_dir = GAMES_DIR / name
     if game_dir.exists():
         shutil.rmtree(game_dir)
-    del ports[name]
-    _save_ports(ports)
+    await _release_port(name)
     return {"success": True}
+
+
+DeploymentKind = Literal["site", "game"]
+
+
+def _deployment_root(kind: DeploymentKind, authorization: str | None) -> Path:
+    _verify_token(authorization, DEPLOY_TOKEN if kind == "site" else GAMES_TOKEN)
+    return SITES_DIR if kind == "site" else GAMES_DIR
+
+
+@app.get("/api/deployments/{kind}")
+async def deployment_inventory(kind: DeploymentKind, authorization: str | None = Header(None)) -> dict:
+    root = _deployment_root(kind, authorization)
+    archives = root / ".archived"
+    archived = sorted(p.name for p in archives.iterdir() if _valid_name(p.name)) if archives.exists() else []
+    if kind == "game":
+        ports = _load_ports()
+        pool = set(range(BASE_PORT, BASE_PORT + MAX_GAMES))
+        return {
+            "active": sorted(ports), "archived": archived,
+            "free_slots": len(pool.difference(ports.values())),
+            "using_slots": sorted(name for name, port in ports.items() if port in pool),
+        }
+    active = sorted(p.name for p in root.iterdir() if p.is_dir() and _valid_name(p.name))
+    return {"active": active, "archived": archived}
+
+
+async def _remove_game_container(name: str) -> None:
+    cname = _container_name(name)
+    result = await _docker(["ps", "-aq", "--filter", f"name=^/{cname}$"])
+    if result.stdout.strip():
+        await _docker(["stop", cname])
+        await _docker(["rm", cname])
+
+
+@app.post("/api/deployments/{kind}/{name}/{action}")
+@_serialize_game_change
+async def change_deployment(kind: DeploymentKind, name: str, action: Literal["archive", "restore"],
+                            authorization: str | None = Header(None)) -> dict:
+    root = _deployment_root(kind, authorization)
+    if not _valid_name(name):
+        raise HTTPException(400, "Invalid deployment name")
+    live = root / name
+    archived = root / ".archived" / name
+    archived.parent.mkdir(exist_ok=True)
+    if kind == "site":
+        src, dest = (live, archived) if action == "archive" else (archived, live)
+        if src.is_dir():
+            if dest.exists():
+                raise HTTPException(409, "Destination already exists")
+            src.rename(dest)
+        elif not dest.is_dir():
+            raise HTTPException(404, "Site not found")
+    else:
+        # An archive marker keeps the original bind mount and saved state intact.
+        # Write it first so an interrupted operation can be retried safely.
+        if not live.is_dir() or (name not in _load_ports() and not archived.exists()):
+            raise HTTPException(404, "Game not found")
+        if action == "archive":
+            archived.touch(exist_ok=True)
+            await _remove_game_container(name)
+            await _release_port(name)
+        elif archived.exists():
+            port = await _allocate_port(name)
+            try:
+                await _remove_game_container(name)
+                await _start_game(name, port)
+            except HTTPException:
+                # A failed docker run can still create a container.
+                await _remove_game_container(name)
+                await _release_port(name)
+                raise
+            archived.unlink()
+    return {"name": name, "kind": kind, "status": "archived" if action == "archive" else "active"}
 
 
 @app.get("/api/games/{name}/logs")
@@ -553,120 +668,50 @@ async def proxy_game(name: str, path: str, request: Request) -> Response:
 
 
 # =============================================================================
-# Brain feed
+# Public homepage
 # =============================================================================
 
 
-class BrainAuthRequest(BaseModel):
-    code: str
-
-
-class BrainAuthResponse(BaseModel):
-    token: str
-
-
-async def _require_brain_auth(
-    authorization: str | None = Header(None),
-    token: str | None = Query(None),
-) -> None:
-    if not auth.is_configured():
-        raise HTTPException(status_code=503, detail="Brain feed not configured")
-    auth_token = None
-    if authorization and authorization.startswith("Bearer "):
-        auth_token = authorization[7:]
-    elif token:
-        auth_token = token
-    if not auth_token or not auth.verify_token(auth_token):
-        raise HTTPException(status_code=401, detail="Invalid or missing token")
-
-
-@app.get("/", response_class=HTMLResponse)
-async def serve_brain_page() -> HTMLResponse:
-    brain_html = STATIC_DIR / "brain" / "index.html"
-    if brain_html.exists():
-        return HTMLResponse(brain_html.read_text(), headers={"Cache-Control": "no-store"})
-    return HTMLResponse("<h1>Brain feed not configured</h1>", status_code=503)
-
-
-@app.post("/api/brain/auth", response_model=BrainAuthResponse)
-async def brain_authenticate(request: BrainAuthRequest) -> BrainAuthResponse:
-    if not auth.is_configured():
-        raise HTTPException(status_code=503, detail="Brain feed not configured")
-    if not auth.verify_code(request.code):
-        raise HTTPException(status_code=401, detail="Invalid code")
-    return BrainAuthResponse(token=auth.generate_token())
-
-
-@app.websocket("/ws/brain")
-async def brain_websocket(websocket: WebSocket, token: str = Query("")) -> None:
-    # Accept before anything else: close codes (4001/4002) only reach the
-    # browser on an accepted socket, and registering an un-accepted socket
-    # for broadcasts gets it evicted on the first send failure -- the client
-    # would receive the replay but never another live event.
-    await websocket.accept()
-    if not auth.verify_token(token):
-        await websocket.close(code=4001, reason="Invalid or expired token")
-        return
-    if not brain.add_client(websocket):
-        await websocket.close(code=4002, reason="Server at capacity")
-        return
+@app.get("/api/ssh/{operation}", include_in_schema=False)
+@app.post("/api/ssh/{operation}", include_in_schema=False)
+async def ssh_setup(request: Request, operation: str) -> Response:
+    """Forward only the installer and its two bounded calls to an isolated Unix socket."""
+    allowed = {"GET": {"setup.sh", "setup.ps1"}, "POST": {"prepare", "finish"}}
+    if (operation not in allowed[request.method] or request.url.hostname != 'wendy.monster'
+            or request.url.query or request.headers.get("origin") or request.headers.get("content-encoding")):
+        raise HTTPException(404)
+    body = bytearray()
+    async for part in request.stream():
+        if len(body) + len(part) > 2048:
+            raise HTTPException(413)
+        body.extend(part)
+    if request.method == "GET" and body:
+        raise HTTPException(400)
+    transport = httpx.AsyncHTTPTransport(uds="/run/wendy-pairing/setup.sock")
     try:
-        # Send channel names so the UI can label channel chips immediately
-        channels_map = brain.get_channels_map()
-        await websocket.send_text(json.dumps({"type": "channels_map", "channels": channels_map}))
-
-        for event in brain.get_recent_events():
-            await websocket.send_text(event)
-        while True:
-            try:
-                await asyncio.wait_for(websocket.receive_text(), timeout=60)
-            except TimeoutError:
-                await websocket.send_text('{"type":"ping"}')
-    except WebSocketDisconnect:
-        pass
-    except Exception:
-        pass
-    finally:
-        brain.remove_client(websocket)
+        async with httpx.AsyncClient(transport=transport, timeout=45) as client:
+            response = await client.request(request.method, "http://pairing/" + operation, content=bytes(body))
+    except httpx.HTTPError:
+        raise HTTPException(503, "SSH setup unavailable") from None
+    if response.status_code != 200:
+        raise HTTPException(503, "SSH setup unavailable")
+    return Response(response.content, media_type="text/plain",
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
-@app.get("/api/brain/stats")
-async def brain_stats(_auth: None = Depends(_require_brain_auth)) -> dict:
-    return brain.get_stats()
-
-
-@app.get("/api/brain/channels")
-async def brain_channels(_auth: None = Depends(_require_brain_auth)) -> dict:
-    """Return {channel_id: folder_name} mapping for channel chip labels."""
-    return {"channels": brain.get_channels_map()}
-
-
-@app.get("/api/brain/agents")
-async def brain_agents(_auth: None = Depends(_require_brain_auth)) -> dict:
-    return {"agents": brain.list_agents()}
-
-
-@app.get("/api/brain/agents/{agent_id}")
-async def brain_agent_events(
-    agent_id: str, limit: int = 50, _auth: None = Depends(_require_brain_auth),
-) -> dict:
-    return {"agent_id": agent_id, "events": brain.get_agent_events(agent_id, limit)}
-
-
-@app.get("/api/brain/beads")
-async def brain_beads(_auth: None = Depends(_require_brain_auth)) -> dict:
-    # Keep REST and WebSocket task metadata consistent.
-    return {"beads": brain._read_beads_list()}
-
-
-@app.get("/api/brain/beads/{task_id}/log")
-async def brain_task_log(
-    task_id: str, offset: int = 0, log_id: str = "",
-    _auth: None = Depends(_require_brain_auth),
-) -> dict:
-    if not re.fullmatch(r"[a-zA-Z0-9_-]+", task_id):
-        raise HTTPException(status_code=400, detail="Invalid task ID")
-    return brain.read_task_log(task_id, offset, log_id)
+@app.get("/")
+async def homepage() -> HTMLResponse:
+    nonce = uuid.uuid4().hex
+    html = (STATIC_DIR / "home.html").read_text(encoding="utf-8").replace("{{nonce}}", nonce)
+    return HTMLResponse(html, headers={
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": (
+            f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'; img-src data:"
+        ),
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 # =============================================================================
@@ -848,13 +893,7 @@ async def serve_avatar(path: str) -> FileResponse:
 
 @app.get("/health")
 async def health() -> dict:
-    return {
-        "status": "healthy",
-        "sites_count": sum(1 for d in SITES_DIR.iterdir() if d.is_dir()) if SITES_DIR.exists() else 0,
-        "games_count": len(_load_ports()),
-        "brain_clients": brain.client_count(),
-        "brain_configured": auth.is_configured(),
-    }
+    return {"status": "healthy"}
 
 
 # =============================================================================
@@ -866,10 +905,7 @@ async def health() -> dict:
 async def serve_site_root(site_name: str) -> FileResponse:
     if not _valid_name(site_name):
         raise HTTPException(status_code=404, detail="Site not found")
-    site_dir = SITES_DIR / site_name
-    if not site_dir.exists():
-        raise HTTPException(status_code=404, detail="Site not found")
-    return FileResponse(site_dir / "index.html")
+    return await serve_site(site_name, "index.html")
 
 
 @app.get("/{site_name}/{path:path}")
@@ -889,7 +925,9 @@ async def serve_site(site_name: str, path: str = "") -> FileResponse:
     if not file_path.exists():
         html_path = file_path.with_suffix(".html")
         if html_path.exists():
-            file_path = html_path
+            file_path = html_path.resolve()
+            if not file_path.is_relative_to(site_dir):
+                raise HTTPException(status_code=403, detail="Access denied")
         else:
             raise HTTPException(status_code=404, detail="Not found")
 

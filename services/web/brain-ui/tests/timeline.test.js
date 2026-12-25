@@ -1,9 +1,61 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildTimeline, filterTimeline, mergeHistory, taskPhase, needsAttention } from '../src/timeline.js'
+import { buildTimeline, eventText, eventTitle, filterTimeline, mergeHistory, taskPhase, needsAttention } from '../src/timeline.js'
 import { appendEvents, frameKey, parseFrame } from '../src/events.js'
 const call = (id, source, input = 'echo hello') => ({ id, channel_id: source, kind: 'tool', tool: 'Bash', input: { command: input }, toolUseId: 'same-id', ts: 100 })
 const output = (id, source, content, isError = false) => ({ id, channel_id: source, kind: 'result', toolUseId: 'same-id', content, isError, ts: 200 })
+
+const delivery = { ts: 1000, channel_id: 'one', event: {
+  type: 'user', session_id: 'chat', isSynthetic: true,
+  message: { content: [{ type: 'text', text: 'Stop hook feedback:\nAutomatic message delivery:\nTask finished' }] },
+} }
+const banner = { ts: 1011, channel_id: 'one', event: {
+  type: 'system', subtype: 'notification', session_id: 'chat',
+  key: 'stop-hook-error', text: 'Stop hook error occurred · ctrl+o to see',
+} }
+const timeline = (...frames) => buildTimeline(frames.flatMap((f,i) => parseFrame(f,String(i))))
+
+test('Analyze Media keeps the question and result on one named row', () => {
+  const [row] = buildTimeline([call('1', 'chat', "analyze_media clip.ogg 'how many tones?'"), output('2','chat','Four')])
+  assert.equal(eventTitle(row), 'Analyze Media')
+  assert.match(eventText(row), /how many tones/)
+  assert.equal(row.output.content, 'Four')
+  assert.equal(eventTitle(call('3', 'chat', 'echo analyze_media')), 'Bash')
+})
+
+test('intentional Stop delivery and its generic banner share a single inspectable row', () => {
+  const rows = timeline(delivery, {...banner, channel_id:'other'}, banner)
+  assert.equal(rows.length, 2)
+  assert.equal(eventTitle(rows[0]), 'Inbox update · turn continued')
+  assert.equal(eventText(rows[0]), 'Task finished')
+  assert.equal(rows[0].sourceFrame, delivery)
+  assert.equal(rows[0].stopNotice, banner)
+  assert.equal(rows[1].notifKey, 'stop-hook-error')
+  assert.equal(timeline(delivery, banner, banner).length, 2)
+})
+
+test('unmatched Stop warnings, real errors and ordinary chat stay visible', () => {
+  assert.equal(timeline(banner)[0].notifKey, 'stop-hook-error')
+  for (const other of [
+    {...banner, ts:3000}, {...banner, ts:999}, {...banner, bead_id:'worker'},
+    {...banner, event:{...banner.event, session_id:'other'}},
+    {...banner, event:{...banner.event, text:'Hook command failed'}},
+  ]) assert.equal(timeline(delivery, other).length, 2)
+  for (const event of [
+    {...delivery.event, isSynthetic:false},
+    {...delivery.event, message:{content:'Stop hook feedback:\nScript failed'}},
+  ]) assert.equal(timeline({...delivery,event}, banner).length, 2)
+  const intervening = {...delivery,event:{...delivery.event,message:{content:'Other update'}}}
+  assert.equal(timeline(delivery,intervening,banner).length,3)
+})
+
+test('remote shell work shows the operator alias without relabeling local calls', () => {
+  const [row] = parseFrame({ bead_id: 'job', event: {type:'assistant', remote:'builder', message:{content:[
+    {type:'tool_use', name:'Check', id:'c', input:{command:'ssh wendy-remote make test'}}
+  ]}}}, 'key')
+  assert.equal(eventText(row), 'SSH · builder · ssh wendy-remote make test')
+  assert.equal(eventText({...call('c',null), remote:'builder'}), 'echo hello')
+})
 test('interleaved sources keep their own tool results', () => {
   const rows = buildTimeline([call('a', 'one'), call('b', 'two'), output('c', 'two', 'second'), output('d', 'one', 'first')])
   assert.equal(rows.length, 2)
