@@ -146,7 +146,8 @@ async def brain_websocket(websocket: WebSocket):
         await websocket.close(code=1008)
         return
     await websocket.accept()
-    session = auth.resolve(websocket.cookies.get(auth.COOKIE, ""))
+    cookie = websocket.cookies.get(auth.COOKIE, "")
+    session = auth.resolve(cookie)
     if not session:
         await websocket.close(code=4001)
         return
@@ -156,8 +157,12 @@ async def brain_websocket(websocket: WebSocket):
     stream = asyncio.create_task(_stream(websocket))
     revoked = asyncio.create_task(session.revoked.wait())
     try:
-        await asyncio.wait({stream, revoked}, timeout=max(0, session.expires - time.monotonic()),
-                           return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait({stream, revoked}, timeout=max(0, session.expires - time.monotonic()),
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if not done:
+            # Timed out, so the session has expired. A coarse clock can wake this a tick
+            # early; end the session here so the cookie stops working as the viewer drops.
+            auth.revoke(cookie)
     finally:
         brain.remove_client(websocket)
         stream.cancel()
