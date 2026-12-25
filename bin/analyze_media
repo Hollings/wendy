@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Ask Astra about an audio recording or the soundtrack of a video."""
+import argparse
+import http.client
+import json
+import os
+import subprocess
+from pathlib import Path
+
+RATE = 48000  # bytes per second at 24 kHz mono, signed 16-bit PCM
+MAX_SECONDS = 300
+
+
+def listen(path, start, duration):
+    if not path.is_file():
+        raise SystemExit("Expected a local audio or video file.")
+    try:
+        clip = subprocess.run([
+            "ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-threads", "1",
+            "-protocol_whitelist", "file", "-format_whitelist",
+            "aac,aiff,amr,asf,avi,caf,flac,flv,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mp3,mpeg,mpegts,ogg,wav,wv",
+            "-ss", str(start), "-i", str(path.resolve()), "-map", "0:a:0", "-vn",
+            "-t", str(duration + .1), "-ac", "1", "-ar", "24000", "-f", "s16le", "pipe:1",
+        ], capture_output=True, timeout=35)
+    except (OSError, subprocess.TimeoutExpired):
+        raise SystemExit("Could not decode the recording. Try a shorter audio file.") from None
+    if clip.returncode or not clip.stdout:
+        raise SystemExit("No decodable audio at that time. Analyze Media cannot see video frames.")
+    limit = int(duration * 24000) * 2
+    return clip.stdout[:limit], len(clip.stdout) > limit
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("file", type=Path)
+    parser.add_argument("question", nargs="?", default="Describe the sounds, speech, music and notable changes.")
+    parser.add_argument("--start", type=float, default=0, help="start in seconds")
+    parser.add_argument("--duration", type=float, default=MAX_SECONDS, help=f"seconds to hear, up to {MAX_SECONDS}")
+    args = parser.parse_args()
+    if not 0 <= args.start < 1e7 or not .01 <= args.duration <= MAX_SECONDS:
+        parser.error(f"Use a nonnegative start and a duration of 0.01 to {MAX_SECONDS} seconds.")
+    if not args.question.strip() or len(args.question) > 4096:
+        parser.error("Use a question of 1 to 4096 characters.")
+    token = os.environ.get("WENDY_API_TOKEN")
+    if not token:
+        parser.error("Analyze Media needs an active Wendy conversation.")
+    audio, more = listen(args.file, args.start, args.duration)
+    header = json.dumps({"question": args.question}, ensure_ascii=False).encode()
+    conn = http.client.HTTPConnection("127.0.0.1", int(os.environ.get("WENDY_PROXY_PORT", "8945")), timeout=160)
+    try:
+        conn.request("POST", "/api/analyze_media", header + b"\n" + audio, {
+            "Authorization": "Bearer " + token, "Content-Type": "application/octet-stream",
+        })
+        response = conn.getresponse()
+        result = json.loads(response.read())
+        if response.status != 200:
+            raise SystemExit(result.get("error", "Analyze Media failed."))
+    except (OSError, http.client.HTTPException, ValueError):
+        raise SystemExit("Analyze Media unavailable. No alternative provider was called.") from None
+    finally:
+        conn.close()
+    end = args.start + len(audio) / RATE
+    print(f"Audio only · {args.start:g}–{end:g}s · times relative to clip"
+          + (f" · more audio at --start {end:g}" if more else ""))
+    print(result["analysis"])
+
+
+if __name__ == "__main__":
+    main()
