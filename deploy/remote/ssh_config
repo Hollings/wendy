@@ -1,0 +1,11 @@
+# Match only the project alias. Never fall through to DNS or another SSH key.
+Host wendy-remote
+    ControlMaster no
+    ControlPath /run/wendy-link/master
+    ProxyCommand /bin/false
+    BatchMode yes
+    IdentityAgent none
+    IdentityFile none
+    ForwardAgent no
+    ForwardX11 no
+Host *

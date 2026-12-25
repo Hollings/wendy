@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Use an approved SSH login directly from Wendy's conversation."""
+import argparse
+import http.client
+import json
+import os
+import shutil
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+def parser():
+    root = argparse.ArgumentParser(description=__doc__)
+    commands = root.add_subparsers(dest='action', required=True)
+    commands.add_parser('list', help='Show approved targets in this channel')
+    for name, description in [('run', 'Run one quoted command'), ('put', 'Upload a file'),
+                              ('get', 'Download a file to a new local path')]:
+        sub = commands.add_parser(name, help=description)
+        sub.add_argument('target', help='Registered alias or exact project ID')
+        if name == 'put':
+            sub.add_argument('local', type=Path)
+        sub.add_argument('argument', metavar='command' if name == 'run' else 'remote_path')
+        if name == 'get':
+            sub.add_argument('local', type=Path)
+    return root
+
+
+def request_body(args):
+    yield (json.dumps([args.action, getattr(args, 'target', ''), getattr(args, 'argument', '')]) + '\n').encode()
+    if args.action == 'put':
+        with args.local.open('rb') as f:
+            while chunk := f.read(65536):
+                yield chunk
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    token = os.environ.get('WENDY_API_TOKEN')
+    if not token:
+        raise ValueError('Only Wendy can use wssh from a live conversation.')
+    if args.action == 'put' and not args.local.is_file():
+        raise ValueError('Choose a readable local file.')
+    if args.action == 'get' and args.local.exists():
+        raise ValueError('Choose a new local path for the download.')
+    port = int(os.environ.get('WENDY_PROXY_PORT', '8945'))
+    req = urllib.request.Request(f'http://127.0.0.1:{port}/api/controller/ssh', data=request_body(args),
+                                 headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/octet-stream'})
+    try:
+        local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with local.open(req, timeout=130) as response:
+            if args.action == 'get' and response.headers.get_content_type() == 'application/octet-stream':
+                with args.local.open('xb') as f:
+                    try:
+                        shutil.copyfileobj(response, f)
+                        if f.tell() != int(response.headers['Content-Length']):
+                            raise ValueError('Incomplete download.')
+                    except BaseException:
+                        f.close()
+                        args.local.unlink(missing_ok=True)
+                        raise
+                print(f'Saved {args.local}')
+                return 0
+            result = json.load(response)
+    except urllib.error.HTTPError as exc:
+        try:
+            message = json.load(exc)['error']
+        except (ValueError, KeyError):
+            message = f'SSH request rejected (HTTP {exc.code}).'
+        raise ValueError(message) from None
+    if args.action == 'list':
+        for row in result['targets']:
+            label = row['name'] or ''
+            print(f"{row['alias']}  {row['project']}  {label}".strip())
+        if not result['targets']:
+            print('No approved SSH connections here.')
+        return 0
+    if result['output']:
+        print(result['output'], end='' if result['output'].endswith('\n') else '\n',
+              file=sys.stderr if result['exit'] else sys.stdout)
+    elif args.action == 'put' and not result['exit']:
+        print(f'Uploaded {args.local}')
+    return result['exit']
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, http.client.HTTPException) as exc:
+        sys.exit(f'wssh: {exc}')

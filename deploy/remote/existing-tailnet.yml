@@ -1,0 +1,29 @@
+# Optional migration for an existing userspace node stored in a volume subdirectory.
+# Stop its old process before starting this service. Never run two copies of a node.
+services:
+  existing-tailnet:
+    image: ${WENDY_TAILSCALE_IMAGE:-tailscale/tailscale:v1.104.2}
+    container_name: wendy-managed-tailnet
+    restart: unless-stopped
+    network_mode: host
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: [tailscaled]
+    command:
+      - --tun=userspace-networking
+      - --statedir=/node/state
+      - --socket=/node/tailscaled.sock
+      - --socks5-server=127.0.0.1:1055
+      - --outbound-http-proxy-listen=127.0.0.1:1056
+    volumes:
+      - type: volume
+        source: existing
+        target: /node
+        volume:
+          nocopy: true
+          subpath: ${WENDY_TAILNET_SUBPATH:?Set the existing node directory}
+volumes:
+  existing:
+    external: true
+    name: ${WENDY_PROJECT_VOLUME:-wendy_data}

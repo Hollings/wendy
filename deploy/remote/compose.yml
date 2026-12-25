@@ -1,0 +1,37 @@
+# Optional overlay on deploy/docker-compose.yml. No credential mounts on the bot.
+services:
+  wendy:
+    volumes:
+      - /srv/secrets/wendy-remotes/policy:/run/wendy-remotes:ro
+      - remote_links:/run/wendy-links
+      - ssh_pairing:/run/wendy-pairing
+    environment:
+      WENDY_LINK_VOLUME: wendy_remote_links
+      WENDY_REMOTE_ENROLLMENT: "1"
+      WENDY_PAIRING_SOCKET: /run/wendy-pairing/setup.sock
+
+  web:
+    volumes:
+      - ssh_pairing:/run/wendy-pairing:ro
+
+  tailnet:
+    profiles: [tailnet]
+    image: ${WENDY_TAILSCALE_IMAGE:-tailscale/tailscale:stable}
+    container_name: wendy-tailnet
+    restart: unless-stopped
+    environment:
+      TS_USERSPACE: "true"
+      TS_AUTH_ONCE: "true"
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SOCKS5_SERVER: 127.0.0.1:1055
+      TS_HOSTNAME: wendy-remotes
+    volumes:
+      - remote_tailnet:/var/lib/tailscale
+
+volumes:
+  ssh_pairing:
+    name: wendy_ssh_pairing
+  remote_links:
+    name: wendy_remote_links
+  remote_tailnet:
+    name: wendy_remote_tailnet
